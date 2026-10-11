@@ -21,9 +21,10 @@ import intyga_verify
 # A receipt's own `signerPublicKey` proves only that the receipt is self-consistent.
 APPROVERS = {"publicKeys": [MY_ENROLLED_APPROVER_KEY_B64]}
 
-# `expected` is what you are ABOUT to execute. `target`, `nonce` and `approvers` are REQUIRED and
-# are asserted from your side; the verifier refuses outright without them.
+# `expected` is what you are ABOUT to execute. `tenantId`, `target`, `nonce` and `approvers` are
+# asserted from your side; tenantId comes from your configured trust anchor, never the receipt.
 EXPECTED = {
+    "tenantId": MY_CONFIGURED_TENANT_ID,
     "target": "prod-db-cluster-01",       # THIS service (DIV Target Isolation)
     "actionType": "wipe_production",
     "params": {"database": "prod-db-1"},
@@ -37,6 +38,10 @@ if not result["ok"]:
 ```
 
 One byte of drift — a swapped target, an appended region — and verification fails, because the signature was over the exact bytes you just recomputed.
+
+Tenant-bound DIV v2 receipts require that independently configured `tenantId` and compare it exactly,
+without case folding or normalization. Omit the field only when re-verifying a historical DIV v1
+receipt; a v1 receipt is refused when a tenant expectation is supplied.
 
 ## Whose quorum? (the requirement floor)
 

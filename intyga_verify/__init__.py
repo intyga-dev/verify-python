@@ -6,14 +6,17 @@ verify receipts does not have to install the full client. Kept byte-identical to
 Rust, and Java verifiers by shared cross-language test vectors.
 """
 
-# NOTE: the pre-DIV canonical_authorization_payload / _v3 builders were removed with the v2/v3
-# formats (ADR 005/014) — do not re-add them here; verify_approval_receipt rejects v != 1.
+# NOTE: the pre-DIV canonical_authorization_payload / _v3 builders were removed with the old
+# formats (ADR 005/014). DIV v1 remains available for historical verification; tenant-bound DIV v2
+# uses the same payload families and verifier entry points.
 from . import ledger
 from .rfc3161 import verify_rfc3161_anchor
 from .crypto import (
     canonical_agent_authority_payload,
     canonical_platform_intent_payload,
     verify_agent_authority,
+    verify_agent_delegation_chain,
+    agent_receipt_digest,
     verify_platform_receipt,
     self_certifying_did,
     stable_stringify,
@@ -43,6 +46,8 @@ __all__ = [
     "canonical_agent_authority_payload",
     "canonical_platform_intent_payload",
     "verify_agent_authority",
+    "verify_agent_delegation_chain",
+    "agent_receipt_digest",
     "verify_platform_receipt",
     "self_certifying_did",
     "stable_stringify",
