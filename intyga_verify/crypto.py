@@ -29,6 +29,8 @@ DIV_OFFLINE_INTENT_TYPE = "div-offline-intent"
 DIV_DELEGATION_TYPE = "div-delegation"
 DIV_AGENT_AUTHORITY_TYPE = "div-agent-authority"
 DIV_PLATFORM_INTENT_TYPE = "div-platform-intent"
+# DEWP §4.7.2 statement type, refused by approval verification. Mirrors ledger_execution.py.
+_DEWP_EXECUTION_EVIDENCE_TYPE = "dewp-execution-evidence"
 # Hard cap on an offline proof's validity window, enforced at verification and not only at mint. An
 # offline relying party has no revocation channel, so the short window is the only bound (DIV §5a.3).
 MAX_OFFLINE_WINDOW_MINUTES = 60
@@ -948,6 +950,14 @@ def verify_approval_receipt(
             "reason": "this is a delegation, which authorizes no action on its own — verify it with "
                       "verify_delegation and pass the result as delegation=, together with an offline "
                       "approval signed by the delegated operators",
+        }
+    # A DEWP execution-evidence statement (DEWP §4.7) is a source's observation AFTER execution, not
+    # an approval. Refused with its own reason, like the other non-approval kinds.
+    if payload_type == _DEWP_EXECUTION_EVIDENCE_TYPE:
+        return {
+            "ok": False,
+            "reason": "this is a DEWP execution-evidence statement, which approves nothing — evaluate it "
+                      "with ledger.evaluate_execution_evidence over an evidence bundle",
         }
     offline = payload_type == DIV_OFFLINE_INTENT_TYPE
     if not offline and payload_type != DIV_INTENT_TYPE:

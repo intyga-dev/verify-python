@@ -371,8 +371,12 @@ def verify_anchor_signature(anchor: Dict[str, Any], public_key_spki_b64: str) ->
 # ── Bundle verification with the DEWP §7.1 property model ─────────────────────────────────────────
 def verify_bundle(bundle: Dict[str, Any], trusted_root: Optional[str] = None, *,
                   anchors=None, anchor_policy=None, resolve_anchor_key=None, external_keys=None,
-                  trusted_checkpoint=None, signature_policy=None, require_signatures=False) -> Dict[str, Any]:
+                  trusted_checkpoint=None, signature_policy=None, require_signatures=False,
+                  evidence_policy=None) -> Dict[str, Any]:
     """Verify a single inclusion-proof bundle. Returns the four independent properties + summary level.
+
+    For an Evidence Record (DEWP §4.7) ``execution`` holds its statement check under
+    ``evidence_policy``; one proof cannot bind a statement, so it is at best ``unbound``.
 
     `trusted_root` is independently obtained. Anchor verification additionally requires the
     caller's policy and trusted-key resolver; the bundle alone never establishes root provenance.
@@ -387,7 +391,8 @@ def verify_bundle(bundle: Dict[str, Any], trusted_root: Optional[str] = None, *,
     try:
         return _verify_bundle_checked(bundle, trusted_root, anchors=anchors, anchor_policy=anchor_policy,
                                       resolve_anchor_key=resolve_anchor_key, external_keys=external_keys,
-                                      trusted_checkpoint=trusted_checkpoint, signature_policy=signature_policy, require_signatures=require_signatures)
+                                      trusted_checkpoint=trusted_checkpoint, signature_policy=signature_policy, require_signatures=require_signatures,
+                                      evidence_policy=evidence_policy)
     except Exception as exc:
         return _invalid(f"malformed bundle or verification input ({type(exc).__name__})")
 
@@ -408,7 +413,8 @@ def _supported_envelope(bundle):
 
 
 def _verify_bundle_checked(bundle, trusted_root, *, anchors, anchor_policy, resolve_anchor_key, external_keys,
-                           trusted_checkpoint=None, signature_policy=None, require_signatures=False):
+                           trusted_checkpoint=None, signature_policy=None, require_signatures=False,
+                           evidence_policy=None):
     notes: List[str] = []
     if trusted_checkpoint is not None and not isinstance(trusted_checkpoint, dict):
         return _invalid("trusted_checkpoint must be a checkpoint record")
@@ -545,10 +551,9 @@ def _verify_bundle_checked(bundle, trusted_root, *, anchors, anchor_policy, reso
     # bundle DID ship. Mirrors `contentBoundWhenPresent` in @intyga/verify ledger-bundle.ts.
     content_bound_when_present = (leaf_binding is True) if canonical is not None else True
 
-    signature = verify_audit_signature(canonical, signature_policy) if content_verified and canonical else unchecked_signature()
-    signature_verified = signature["status"] == "verified"
     anchor_verified, divergence = False, False
     witness_times: Dict[str, int] = {}
+    anchored_time_ms: Optional[int] = None
     external_check = bool(external_keys and (external_keys.get("rekor") or external_keys.get("rfc3161")))
     if anchor_policy is not None and (callable(resolve_anchor_key) or external_check) and daily_root:
         candidates = anchors if anchors is not None else [
@@ -562,6 +567,11 @@ def _verify_bundle_checked(bundle, trusted_root, *, anchors, anchor_policy, reso
         anchor_verified = commitment_verified and verdict["ok"]
         divergence = verdict["divergence"]
         witness_times = verdict.get("witnessTimes") or {}
+        # DEWP §4.7.5: the earliest external witness time among the issuers that COUNTED (a SELF
+        # anchor has none) — the only time a bounded evidence-source key is placed at.
+        counted = [witness_times[i] for i in verdict["verifiedIssuers"] if type(witness_times.get(i)) in (int, float)]
+        if anchor_verified and counted:
+            anchored_time_ms = min(counted) * 1000
         if divergence:
             notes.append("ANCHOR DIVERGENCE: " + verdict.get("reason", "conflicting roots"))
         elif not verdict["ok"]:
@@ -593,6 +603,16 @@ def _verify_bundle_checked(bundle, trusted_root, *, anchors, anchor_policy, reso
             "claim is separate from the anchorVerified result under the caller policy"
         )
 
+    # DEWP §4.7: the signature and statement checks run once the anchored time is known (§4.7.5) — a
+    # caller key with a validity interval is placed in time by the counted anchors' external witness,
+    # never by the statement's own timestamps. With no counting anchor (divergence included) it has no
+    # anchored time, and the two reports agree on a bounded key.
+    anchored = anchored_time_ms if anchor_verified else None
+    signature = (verify_audit_signature(canonical, signature_policy, evidence_policy, anchored)
+                 if content_verified and canonical else unchecked_signature())
+    signature_verified = signature["status"] == "verified"
+    execution = (check_execution_evidence_leaf(canonical, evidence_policy, anchored)
+                 if content_verified and canonical and is_execution_evidence_leaf(canonical) else None)
     properties = {
         "commitmentVerified": commitment_verified,
         "contentVerified": content_verified,
@@ -628,6 +648,7 @@ def _verify_bundle_checked(bundle, trusted_root, *, anchors, anchor_policy, reso
         "witnessTimes": witness_times,
         "properties": properties,
         "signature": signature,
+        "execution": execution,
         "checks": {"leafBinding": leaf_binding, "headerBinding": header_binding},
         "verificationLevel": level,
         "notes": notes,
@@ -646,6 +667,7 @@ def _invalid(reason: str) -> Dict[str, Any]:
             "signatureVerified": False,
             "anchorVerified": False,
         },
+        "execution": None,
         "checks": {"leafBinding": None, "headerBinding": None},
         "verificationLevel": "INVALID",
         "notes": [reason],
@@ -660,3 +682,11 @@ from .ledger_advanced import (
     chain_preimage, chain_hash, verify_roots_chain, verify_evidence_bundle,
 )
 from .rfc3161 import verify_rfc3161_anchor
+from .ledger_execution import (  # noqa: E402 — after the primitives, like the imports above
+    DEWP_EXECUTION_EVIDENCE_TYPE, EXECUTION_DISPATCHED, EXECUTION_CONFIRMED, EXECUTION_CONTRADICTED,
+    EXECUTION_UNCONFIRMED, MAX_EXECUTION_EVIDENCE_BYTES, DEFAULT_EVIDENCE_SKEW_SECONDS,
+    DEFAULT_MAX_EVIDENCE_WINDOW_SECONDS,
+    parse_execution_evidence_statement, canonical_execution_evidence_statement, execution_payload_sha256,
+    is_execution_evidence_payload, is_execution_evidence_leaf, verify_evidence_signature,
+    check_execution_evidence_leaf, evaluate_execution_evidence,
+)

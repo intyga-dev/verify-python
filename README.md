@@ -117,6 +117,18 @@ DEWP Extended Profile (§9.2). WebAuthn audit signatures require profile-carried
 full DIV receipt separately for authorization and quorum. Offline authority verification checks the seal, not subsequent online
 revocation. Verification does not consume a nonce or prove execution.
 
+DEWP §4.7 execution evidence is reported by `verify_evidence_bundle` under `execution`: a check per
+Evidence Record and an Execution Status (`confirmed`, `contradicted`, `unconfirmed`, `pending`,
+`not_reported`) for every approval nonce named by an Approval, Dispatch or Evidence Record, under
+`evidence_policy` (evidence-source trust, separate from approver trust; a key may carry a
+`notBefore`/`notAfter` interval, checked at the anchored time of the record's own checkpoint and
+nothing else — an entry with any other member or a non-string bound fails closed), `execution_now`,
+`evidence_skew_seconds` (default 30) and `max_evidence_window_seconds` (default 86 400). Dispatch
+conflicts, late contradictions, untrusted contradictions, capped windows and per-source counter gaps
+and divergences are reported as findings; `require_execution_confirmed` fails on all but a capped
+window.
+`confirmed` reports what a source you trust observed, not physical truth (§4.7.6).
+
 ## Also available in
 - TypeScript — [`@intyga/verify`](https://github.com/intyga-dev/verify)
 - Go — [`verify-go`](https://github.com/intyga-dev/verify-go)

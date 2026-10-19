@@ -36,7 +36,12 @@ def _safe_result(kind):
                 if kind == "evidence bundle":
                     return {"ok": False, "total": 0, "contentVerified": 0, "commitmentOnly": 0,
                             "failed": [{"seq": "-", "reason": reason}], "roots": [],
-                            "signatures": {"verified": 0, "invalid": [], "notCheckable": 0}, "notes": [reason]}
+                            "signatures": {"verified": 0, "invalid": [], "notCheckable": 0},
+                            "execution": {"checks": [], "byNonce": {}, "confirmed": [], "contradicted": [],
+                                          "unconfirmed": [], "pending": [], "notReported": [],
+                                          "lateContradicted": [], "untrustedContradicted": [],
+                                          "dispatchConflicts": [], "sources": {}},
+                            "notes": [reason]}
                 if kind == "roots chain":
                     return {"ok": False, "verifiedCount": 0, "brokenAt": -1, "unchained": False, "reason": reason}
                 if kind == "anchor quorum":
@@ -62,9 +67,18 @@ def unchecked_signature():
     return {"status": "not_checked", "reason": "Content not verified or unavailable.", "trusted": False}
 
 
-def verify_audit_signature(c, policy=None):
-    """Committed signature only, not authorization/quorum. Policy is independently provisioned."""
+def verify_audit_signature(c, policy=None, evidence_policy=None, anchored_time_ms=None):
+    """Committed signature only, not authorization/quorum. Policy is independently provisioned.
+
+    An Evidence Record (DEWP §4.7) is checked against evidence-source trust only, and only once the
+    caller supplies any trust: an approver key never vouches for a statement and a source key never
+    vouches for an approval (§4.7.5). With no trust at all, §4.6.1's embedded-key check is unchanged.
+    ``anchored_time_ms`` is the record's anchored time (§4.7.5) for an evidence-source key that
+    carries a validity interval: None means no counting anchor covers it, and such a key establishes
+    nothing.
+    """
     from .crypto import _verify_witness
+    from .ledger_execution import is_execution_evidence_leaf, verify_evidence_signature
     def result(status, reason, trusted=False):
         return {"status": status, "reason": reason, "trusted": trusted}
     alg = c.get("sigAlg")
@@ -76,6 +90,13 @@ def verify_audit_signature(c, policy=None):
         return result("not_checked", "Unsupported signature algorithm.")
     if not c.get("signature") or not c.get("signedPayload"):
         return result("not_checked", "Signature or signed payload is missing.")
+    if (policy is not None or evidence_policy is not None) and is_execution_evidence_leaf(c):
+        if alg != "ES256":
+            return result("not_checked", "Evidence statements are signed with ES256 only.")
+        if evidence_policy is None:
+            return result("not_checked", "No caller-trusted key for this evidence source.")
+        evidence = verify_evidence_signature(c, evidence_policy, anchored_time_ms)
+        return result(evidence["status"], evidence["reason"], evidence["trusted"])
     if policy is None and alg == "ES256":
         if not c.get("signerPublicKey"):
             return result("not_checked", "Signer public key is missing.")
@@ -406,8 +427,21 @@ def leaf_count_mismatch(proof, entry_count):
 @_safe_result("evidence bundle")
 def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_policy=None,
                            resolve_anchor_key=None, external_keys=None, trusted_checkpoints=None,
-                           signature_policy=None, require_signatures=False):
+                           signature_policy=None, require_signatures=False, evidence_policy=None,
+                           require_execution_confirmed=False, execution_now=None, evidence_skew_seconds=None,
+                           max_evidence_window_seconds=None):
     """Verify a multi-event export, including committed counters and optional anchor quorum.
+
+    DEWP §4.7 execution evidence is reported under ``execution`` (per-record checks and a status per
+    approval nonce) using ``evidence_policy`` — evidence-source trust, kept separate from approver
+    trust — at evaluation time ``execution_now`` (a datetime, default now), with the caller's
+    ``evidence_skew_seconds`` (default 30) and ``max_evidence_window_seconds`` (default 86 400). A
+    source key carrying a validity interval is placed in time by the record's anchored time, the
+    earliest external witness among the anchors that counted for the checkpoint its own proof names
+    (§4.7.5); the §4.6.1 signature report uses the same time. It never changes the properties above;
+    ``require_execution_confirmed`` fails the bundle unless it reports at least one nonce, every one
+    is ``confirmed``, and no dispatch conflict, late contradiction, untrusted contradiction, source
+    gap or divergence is found.
 
     ``trusted_checkpoints`` are checkpoint records YOU hold (chain-verified roots-file lines, DEWP
     §5.4.1). Their roots are trusted roots; a bundle checkpoint over one must agree with it on every
@@ -418,6 +452,8 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
     content, commitment, redacted = 0, 0, 0
     signatures = {"verified": 0, "invalid": [], "notCheckable": 0}
     signature_checks = {}
+    content_entries = []  # leaf-bound entries, the only ones §4.7 may read
+    entry_root_by_seq = {}  # each content-verified entry's own checkpoint root, from its inclusion proof
     entries, checkpoints = bundle["entries"], bundle["checkpoints"]
     if not isinstance(entries, list) or not isinstance(checkpoints, list):
         raise ValueError("entries/checkpoints must be arrays")
@@ -458,6 +494,20 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
             if shown is not None and held is not None and shown != held:
                 failed.append({"seq": "-", "reason": f"checkpoint {cp.get('id')} {field} contradicts your "
                                "trusted checkpoint record for its root"})
+    # One root, one checkpoint. A second entry for a root the bundle already lists — with a wider seq
+    # range, or without the chain fields the first one is held to — would otherwise ride on the first
+    # one's anchor verdict: anchors are checked against the FIRST checkpoint for a root, but a record's
+    # anchored time (DEWP §4.7.5) would be looked up through whichever copy claimed to cover it.
+    seen_roots = {}
+    for cp in checkpoints:
+        shape = [cp.get("id"), cp.get("seqStart"), cp.get("seqEnd"), cp.get("entryCount"), cp.get("anchoredAt"),
+                 cp.get("chainHash"), cp.get("prevChainHash")]
+        prior = seen_roots.get(cp["root"])
+        if prior is None:
+            seen_roots[cp["root"]] = shape
+        elif prior != shape:
+            failed.append({"seq": "-", "reason": f"checkpoint {cp.get('id')} lists a root the bundle already states "
+                           "with different fields"})
     known = {cp["root"]: cp.get("anchorRef") for cp in checkpoints}
     by_root = {}
     for cp in checkpoints:
@@ -552,14 +602,11 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
             if canonical.get("tenantId") is not None and canonical["tenantId"] != tenant:
                 failed.append({"seq": seq, "reason": "entry belongs to another tenant"})
                 continue
-            check = verify_audit_signature(canonical, signature_policy)
-            signature_checks[seq] = check
-            if check["status"] == "verified":
-                signatures["verified"] += 1
-            elif check["status"] == "invalid":
-                signatures["invalid"].append({"seq": seq})
-            else:
-                signatures["notCheckable"] += 1
+            # §7.1 signatureVerified is checked below, once the anchor quorum has run: the leaf binding
+            # above passed, so the signature is provably the committed one, and an evidence-source key
+            # with a validity interval needs the record's anchored time (DEWP §4.7.5) to be placed in time.
+            content_entries.append({"seq": seq, "leaf": canonical})
+            entry_root_by_seq[seq] = root
             content += 1
         else:
             failed.append({"seq": seq, "reason": "unredacted entry is missing its canonical preimage"})
@@ -651,6 +698,49 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
         notes.append("Some caller anchor keys name unknown checkpoints; they cannot establish divergence")
     if not can_check:
         notes.append("No complete anchor policy or caller trust supplied; no anchor quorum evaluated")
+    # DEWP §4.7.5: a record's anchored time is the earliest external witness time among the anchors
+    # that COUNTED toward quorum for the checkpoint ITS OWN inclusion proof names, and only when its
+    # seq lies within the range those anchors were held to. Only issuers in verifiedIssuers counted;
+    # a SELF/ES256 anchor has no witness time and contributes nothing. Never another checkpoint's
+    # time: a listed checkpoint claiming a wider range would otherwise backdate every record under
+    # it. Used solely to place a caller key's validity interval in time — never a self-claimed
+    # observedAt/sampledAt.
+    anchored_root_ms = {}
+    for r in roots:
+        if r["anchorVerified"] is not True:
+            continue
+        times = [r["witnessTimes"][i] for i in r["verifiedIssuers"] if type(r["witnessTimes"].get(i)) in (int, float)]
+        if times:
+            anchored_root_ms[r["root"]] = min(times) * 1000
+
+    def seq_num(value):
+        return int(value) if isinstance(value, str) and value.isdigit() and value.isascii() else None
+
+    def anchored_time(seq):
+        root = entry_root_by_seq.get(seq)
+        if root is None:
+            return None
+        t = anchored_root_ms.get(root)
+        if t is None:
+            return None
+        expected = effective(root)
+        s, lo, hi = seq_num(seq), seq_num(expected["seqStart"]), seq_num(expected["seqEnd"])
+        if s is None or lo is None or hi is None or s < lo or s > hi:
+            return None
+        return t
+
+    # §7.1 signatureVerified per content-verified entry, with the anchored time now known, so the
+    # §4.6.1 report and the §4.7.3 statement check agree on a bounded evidence-source key.
+    for item in content_entries:
+        seq = item["seq"]
+        check = verify_audit_signature(item["leaf"], signature_policy, evidence_policy, anchored_time(seq))
+        signature_checks[seq] = check
+        if check["status"] == "verified":
+            signatures["verified"] += 1
+        elif check["status"] == "invalid":
+            signatures["invalid"].append({"seq": seq})
+        else:
+            signatures["notCheckable"] += 1
     signatures["checks"] = [{"seq": e["event"]["seq"], **signature_checks.get(e["event"]["seq"], unchecked_signature())} for e in entries]
     if require_signatures:
         for check in signatures["checks"]:
@@ -658,7 +748,45 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
                 failed.append({"seq": check["seq"], "reason": "Required trusted signature: " + check["reason"]})
     if signatures["invalid"]:
         notes.append("Committed signature material does not verify; this is not bundle tampering")
+
+    from .ledger_execution import evaluate_execution_evidence
+    execution = evaluate_execution_evidence(content_entries, policy=evidence_policy, now=execution_now,
+                                            skew_seconds=evidence_skew_seconds,
+                                            max_window_seconds=max_evidence_window_seconds,
+                                            anchored_time=anchored_time)
+    if require_execution_confirmed:
+        if not execution["byNonce"]:
+            failed.append({"seq": "-", "reason": "Required confirmed execution: the bundle records no execution"})
+        for nonce, item in execution["byNonce"].items():
+            if item["status"] != "confirmed":
+                failed.append({"seq": item["dispatchSeq"] or (item["evidenceSeqs"] or ["-"])[0],
+                               "reason": f"Required confirmed execution: nonce {nonce} is {item['status']}"})
+            # §4.7.4: a dispatch conflict means the executing party wrote two accounts of what it sent.
+            if item["dispatchConflict"]:
+                seqs = ", ".join(str(s) for s in item["dispatchConflict"])
+                failed.append({"seq": item["dispatchConflict"][0] or "-",
+                               "reason": f"Required confirmed execution: nonce {nonce} has conflicting Dispatch Records (seq {seqs})"})
+            # §4.7.4: a registered source signed a contradiction the status could not count — after the
+            # window the executing party chose, or under a key the bundle cannot place in time. Neither
+            # may clear a policy that requires confirmation.
+            if item["lateContradiction"]:
+                seqs = ", ".join(str(s) for s in item["lateContradiction"])
+                failed.append({"seq": item["lateContradiction"][0] or "-",
+                               "reason": f"Required confirmed execution: nonce {nonce} has a late contradiction (seq {seqs})"})
+            if item["untrustedContradiction"]:
+                seqs = ", ".join(str(s) for s in item["untrustedContradiction"])
+                failed.append({"seq": item["untrustedContradiction"][0] or "-",
+                               "reason": f"Required confirmed execution: nonce {nonce} has a contradiction under a "
+                               f"provisioned key that established no trust (seq {seqs})"})
+        # §4.7.3 source continuity: a gap or a divergence means the bundle does not carry the whole account.
+        for source, c in execution["sources"].items():
+            if c["gaps"]:
+                ranges = ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in c["gaps"])
+                failed.append({"seq": "-", "reason": f"Required confirmed execution: source {source} is missing statement(s) {ranges}"})
+            if c["divergent"]:
+                values = ", ".join(str(v) for v in c["divergent"])
+                failed.append({"seq": "-", "reason": f"Required confirmed execution: source {source} signed two statements under sequence {values}"})
     all_anchored = anchor_policy is None or (can_check and all(r["anchorVerified"] is True for r in roots))
     return {"ok": not failed and bool(entries) and trusted is not None and all_anchored,
             "total": len(entries), "contentVerified": content, "commitmentOnly": commitment,
-            "failed": failed, "roots": roots, "signatures": signatures, "notes": notes}
+            "failed": failed, "roots": roots, "signatures": signatures, "execution": execution, "notes": notes}

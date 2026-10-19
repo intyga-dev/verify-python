@@ -11,6 +11,24 @@ entry below describes a change to that extracted surface, which usually arrives 
 
 ## [Unreleased]
 
+## [2.1.0]
+
+- **DEWP 1.1 §4.7 execution evidence** in the extracted verifier (`ledger_execution.py`): see the
+  `intyga-sdk` 1.2.0 entry. Envelope and profile unchanged. Includes the October 2026
+  pre-publication review: nine-member statements (`sampledAt`, `sequence`), binding to any
+  Dispatch Record with the matching hash and reported dispatch conflicts, a verifier-bounded window
+  (`max_evidence_window_seconds`, default 86 400; 30 s default skew), every Approval Record's nonce
+  reported, late-contradiction alerts, per-source counter continuity, evidence-source keys with
+  validity intervals checked at the anchored time of the record's own checkpoint only (a root
+  listed twice with differing fields is refused; the §4.6.1 signature report uses the same time; a
+  key entry with an unknown member or a non-string bound fails closed), untrusted-contradiction
+  findings, skew/window options that fall back to their defaults unless finite and non-negative,
+  and `require_execution_confirmed` failing on any dispatch conflict, late or untrusted
+  contradiction, gap or divergence.
+- Keep bound, late contradictions signed by caller-provisioned keys as untrusted-contradiction
+  findings when key trust is not established. Requiring confirmed execution rejects them even
+  alongside a trusted confirmation; execution status and trust are unchanged.
+
 ## [2.0.0]
 
 - Bind delegation verification to the independently expected requester; a workload cannot reuse

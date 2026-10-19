@@ -219,5 +219,82 @@ class TestVerifierParityVectors(unittest.TestCase):
             assert result["verifiedCount"] == case["verifiedCount"]
 
 
+
+class TestExecutionEvidenceVectors(unittest.TestCase):
+  """DEWP §4.7 (version 1.1): the shared `executionEvidence` section, run exactly as TS runs it."""
+
+  def setUp(self):
+    self.section = _load()["executionEvidence"]
+
+  def test_evidence_bundle_cases(self):
+    ledger = intyga_verify.ledger
+    for case in self.section["cases"]:
+      with self.subTest(case["name"]):
+        o = case["options"]
+        rekor = o.get("rekorSpki")
+        result = ledger.verify_evidence_bundle(
+          case["bundle"], trusted_roots=o["trustedRoots"], evidence_policy=o.get("evidencePolicy"),
+          signature_policy=o.get("signaturePolicy"), execution_now=_at(o["now"]),
+          evidence_skew_seconds=o.get("skewSeconds"), max_evidence_window_seconds=o.get("maxWindowSeconds"),
+          require_execution_confirmed=o.get("requireExecutionConfirmed", False),
+          # The anchored-time cases (DEWP §4.7.5) carry a Rekor-witnessed anchor in the bundle's
+          # checkpoint and pin the log key inline: the section stays self-contained.
+          anchor_policy=case.get("policy"),
+          external_keys={"rekor": rekor} if isinstance(rekor, str) else None)
+        self.assertEqual(result["ok"], case["ok"], [f["reason"] for f in result["failed"]])
+        expected = case["execution"]
+        self.assertEqual({n: v["status"] for n, v in result["execution"]["byNonce"].items()}, expected["byNonce"])
+        self.assertEqual([{"seq": c["seq"], "status": c["status"], "trusted": c["trusted"]}
+                          for c in result["execution"]["checks"]], expected["checks"],
+                         [c["reason"] for c in result["execution"]["checks"]])
+        findings = expected.get("findings") or {}
+        if "lateContradicted" in findings:
+          self.assertEqual(result["execution"]["lateContradicted"], findings["lateContradicted"])
+        if "untrustedContradicted" in findings:
+          self.assertEqual(result["execution"]["untrustedContradicted"], findings["untrustedContradicted"])
+        if "dispatchConflicts" in findings:
+          self.assertEqual(result["execution"]["dispatchConflicts"], findings["dispatchConflicts"])
+        if "sources" in findings:
+          self.assertEqual(result["execution"]["sources"], findings["sources"])
+        if "windowCapped" in findings:
+          self.assertEqual({n: v["windowCapped"] for n, v in result["execution"]["byNonce"].items()},
+                           findings["windowCapped"])
+        if "signatures" in case:
+          self.assertEqual([{"seq": c["seq"], "status": c["status"], "trusted": c["trusted"]}
+                            for c in result["signatures"]["checks"]], case["signatures"])
+
+  def test_single_proof_cases(self):
+    ledger = intyga_verify.ledger
+    for case in self.section["proofs"]:
+      with self.subTest(case["name"]):
+        o = case["options"]
+        result = ledger.verify_bundle(case["bundle"], o["trustedRoot"], evidence_policy=o.get("evidencePolicy"))
+        self.assertTrue(result["properties"]["contentVerified"])
+        got = result["execution"]
+        self.assertEqual(None if got is None else {"status": got["status"], "trusted": got["trusted"]},
+                         case["execution"])
+
+  def test_statement_parser_and_builder(self):
+    ledger = intyga_verify.ledger
+    for case in self.section["statements"]:
+      with self.subTest(case["name"]):
+        self.assertEqual(ledger.parse_execution_evidence_statement(case["bytes"])["ok"], case["ok"])
+    for case in self.section["builder"]:
+      i = case["input"]
+      self.assertEqual(ledger.canonical_execution_evidence_statement(
+        i["nonce"], i["payloadSha256"], i["source"], i["verdict"], i["observedAt"], i["sampledAt"], i["sequence"],
+        i["observation"]), case["bytes"])
+
+  def test_approval_verifier_refuses_a_statement(self):
+    vectors = json.loads(CANONICAL_VECTORS.read_text(encoding="utf-8"))
+    case = next(r for r in vectors["receipts"] if r["name"] == "execution-evidence-refused-by-approval-verifier")
+    receipt = case["receipt"]
+    result = intyga_verify.verify_approval_receipt(
+      receipt, {"target": receipt["target"], "actionType": receipt["actionType"], "params": receipt["params"],
+                "nonce": json.loads(receipt["canonicalPayload"])["approval"]["nonce"]})
+    self.assertFalse(result["ok"])
+    self.assertIn("execution-evidence statement", result["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()
