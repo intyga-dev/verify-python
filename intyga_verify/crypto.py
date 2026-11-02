@@ -8,7 +8,7 @@ import os
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 
 # DIV protocol constants. v1 remains the historical unbound format; v2 adds tenantId.
 DIV_VERSION = 1
@@ -78,6 +78,7 @@ def _never_raises(fn):
 # RECOMMENDED expiry tolerance in seconds (DIV §6.2).
 DEFAULT_CLOCK_SKEW_SECONDS = 30
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
@@ -243,7 +244,7 @@ def canonical_intent_payload(
     ``allowedAaguids`` is sorted here: the SET is the policy, and an unordered list would make two
     identical policies produce different signed bytes.
     """
-    req, rq = _canonical_common(requester, requirement)
+    req, rq = _canonical_common(requester, requirement, True)
     payload = {
             "type": DIV_INTENT_TYPE,
             "target": target,
@@ -285,7 +286,7 @@ def _tenant_builder_kwargs(tenant_id: Optional[str]) -> Dict[str, str]:
 
 
 def _canonical_common(
-    requester: Dict[str, Any], requirement: Dict[str, Any]
+    requester: Dict[str, Any], requirement: Dict[str, Any], ordinary: bool
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """The requester + requirement projection shared by all three canonical builders.
 
@@ -293,6 +294,10 @@ def _canonical_common(
     builder but not the others is exactly the drift the cross-language vectors exist to catch.
     ``allowedAaguids`` is sorted because the SET is the policy — an unordered list would make two
     identical policies produce different signed bytes.
+
+    ``ordinary`` is True only for ``div-intent-verification``: the one payload kind that may carry
+    ``requireEnrolledDevice`` (DIV §4.3.2). Every other builder passes False so a caller cannot sign a
+    kind whose verifiers would refuse the field.
     """
     attestation_val = requester.get("attestation")
     if attestation_val is None:
@@ -303,9 +308,17 @@ def _canonical_common(
             "issuer": attestation_val.get("issuer", ""),
             "subject": attestation_val.get("subject", ""),
         }
-    return (
-        {"did": requester.get("did", ""), "attestation": attestation},
-        {
+    # Present means a valid DID (DIV §4.3.1a), as in the reference: an explicit null or any other
+    # non-DID value is refused, never signed and never dropped.
+    if "credentialIssuerDid" in requester and not _valid_did(requester["credentialIssuerDid"]):
+        raise NonCanonicalValue("credentialIssuerDid must be a valid DID")
+    if "excludedSignerDids" in requirement and not _valid_signer_exclusions(requirement["excludedSignerDids"]):
+        raise NonCanonicalValue("excludedSignerDids must be a DID array")
+    device = _enrolled_device_field(requirement, ordinary)
+    requester_out = {"did": requester.get("did", ""), "attestation": attestation}
+    if "credentialIssuerDid" in requester:
+        requester_out["credentialIssuerDid"] = requester["credentialIssuerDid"]
+    requirement_out = {
             "requiredApprovals": requirement.get("requiredApprovals", 1),
             "requireHardwareKey": requirement.get("requireHardwareKey", False),
             # UTF-16 code units, not Python's native code-point order — the same key the object keys
@@ -320,8 +333,80 @@ def _canonical_common(
             # Defaulted to "" (never "human") so a caller that forgot the field produces bytes no
             # verifier accepts, rather than silently minting a human-class attestation.
             "signerClass": requirement.get("signerClass", ""),
-        },
-    )
+        }
+    if "excludedSignerDids" in requirement:
+        requirement_out["excludedSignerDids"] = sorted(
+            set(requirement["excludedSignerDids"]), key=lambda did: did.encode("utf-16-be")
+        )
+    requirement_out.update(device)
+    return requester_out, requirement_out
+
+
+#: DIV §5 step 3e reasons. Identical text in every port (pinned by verifier-parity-vectors.json).
+ENROLLED_DEVICE_MALFORMED_REASON = "requirement.requireEnrolledDevice must be omitted or true (DIV §4.3.2)"
+ENROLLED_DEVICE_ORDINARY_ONLY_REASON = (
+    "requireEnrolledDevice is defined only for ordinary approval intents (DIV §4.3.2)"
+)
+ENROLLED_DEVICE_WITH_HARDWARE_REASON = (
+    "requireEnrolledDevice cannot be combined with requireHardwareKey or allowedAaguids (DIV §4.3.2)"
+)
+ENROLLED_DEVICE_KEYS_REQUIRED_REASON = (
+    "the signed policy requires an enrolled approver device; supply expected['enrolledDeviceKeys'] from "
+    "your own enrollment records (DIV §4.3.2)"
+)
+ENROLLED_DEVICE_KEYS_MALFORMED_REASON = "expected['enrolledDeviceKeys'] must be an array of base64 public keys"
+
+
+def _enrolled_device_field(requirement: Dict[str, Any], ordinary: bool) -> Dict[str, Any]:
+    """The optional ``requireEnrolledDevice`` member, or nothing (DIV §4.3.2).
+
+    Serialized ONLY when True, and then as the literal ``true``: absence is "not required", so every
+    historical payload keeps its exact bytes and one policy has one encoding (False is never emitted).
+    Refuses every combination DIV forbids, exactly as the reference's ``enrolledDeviceField``.
+    """
+    if "requireEnrolledDevice" not in requirement:
+        return {}
+    value = requirement["requireEnrolledDevice"]
+    if value is False:
+        return {}
+    if value is not True:
+        raise NonCanonicalValue("requireEnrolledDevice must be a boolean")
+    if not ordinary:
+        raise NonCanonicalValue(ENROLLED_DEVICE_ORDINARY_ONLY_REASON)
+    aaguids = requirement.get("allowedAaguids")
+    if _js_truthy(requirement.get("requireHardwareKey")) or (isinstance(aaguids, list) and len(aaguids) > 0):
+        raise NonCanonicalValue(ENROLLED_DEVICE_WITH_HARDWARE_REASON)
+    return {"requireEnrolledDevice": True}
+
+
+def _enrolled_device_structure_problem(requirement: Dict[str, Any], ordinary: bool) -> Optional[str]:
+    """DIV §5 step 3e, structural half: the field is absent, or exactly ``true`` on an ordinary intent
+    with no hardware requirement. Read from the parsed signed requirement, so ``false`` and ``null``
+    are refused rather than dropped."""
+    if "requireEnrolledDevice" not in requirement:
+        return None
+    if requirement["requireEnrolledDevice"] is not True:
+        return ENROLLED_DEVICE_MALFORMED_REASON
+    if not ordinary:
+        return ENROLLED_DEVICE_ORDINARY_ONLY_REASON
+    if requires_hardware_credential(requirement):
+        return ENROLLED_DEVICE_WITH_HARDWARE_REASON
+    return None
+
+
+def _enrolled_device_fingerprints(expected: Dict[str, Any]) -> "set | str":
+    """DIV §5 step 3e, list half: the caller's enrolled device keys as key fingerprints (so SPKI and
+    COSE spellings of one key match, like the one-key-one-person rule), or a refusal reason. Only
+    consulted under a signed ``requireEnrolledDevice``; a malformed list is refused even then, never
+    read as "no list"."""
+    if "enrolledDeviceKeys" not in expected:
+        return ENROLLED_DEVICE_KEYS_REQUIRED_REASON
+    keys = expected["enrolledDeviceKeys"]
+    if not isinstance(keys, list) or any(not isinstance(k, str) or k == "" for k in keys):
+        return ENROLLED_DEVICE_KEYS_MALFORMED_REASON
+    if not keys:
+        return ENROLLED_DEVICE_KEYS_REQUIRED_REASON
+    return {_key_fingerprint(k) for k in keys}
 
 
 def canonical_offline_intent_payload(
@@ -347,7 +432,7 @@ def canonical_offline_intent_payload(
     ``challenged_at`` exists so a verifier can bound the validity WINDOW, not merely the expiry: a
     payload minted with an over-long ``expires_at`` is otherwise indistinguishable from a correct one.
     """
-    req, rq = _canonical_common(requester, requirement)
+    req, rq = _canonical_common(requester, requirement, False)
     payload = {
             "type": DIV_OFFLINE_INTENT_TYPE,
             "target": target,
@@ -390,7 +475,7 @@ def canonical_delegation_payload(
     describes the quorum that signed this delegation; ``delegated_quorum`` is how many of
     ``delegated_to`` must sign at incident time. Two different quorums, so both are in the signed bytes.
     """
-    req, rq = _canonical_common(requester, requirement)
+    req, rq = _canonical_common(requester, requirement, False)
     payload = {
             "type": DIV_DELEGATION_TYPE,
             "target": target,
@@ -416,7 +501,7 @@ def canonical_agent_authority_payload(
     tenant_id: Any = _TENANT_ID_ABSENT,
 ) -> str:
     """DIV §5b governance evidence; never an execution approval."""
-    req, rq = _canonical_common(requester, requirement)
+    req, rq = _canonical_common(requester, requirement, False)
     payload = {
         "type": DIV_AGENT_AUTHORITY_TYPE, "target": target,
         "actionPatterns": sorted(action_patterns, key=lambda p: p.encode("utf-16-be")),
@@ -643,8 +728,12 @@ _AGENT_CURRENCY = re.compile(r"[A-Z]{3}\Z")
 _AGENT_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\Z")
 
 
-def _validate_agent_context(context, exp, sig_alg):
-    """Validate the PEP's independently supplied agent context before reconstructing bytes."""
+def _validate_agent_context(context, exp, sig_alg=None):
+    """Validate the PEP's independently supplied agent context before reconstructing bytes (the
+    reference's ``validateAgentIntentContext``; the irreversible/AUTO_APPROVED rule is checked by the
+    caller, after ``nbf``, as in the reference)."""
+    if not isinstance(context, dict):
+        context = {}
     action = context.get("action")
     if not isinstance(action, dict) or action.get("reversibility") not in ("reversible", "irreversible"):
         return "invalid agent action reversibility"
@@ -684,8 +773,6 @@ def _validate_agent_context(context, exp, sig_alg):
     from_time, to_time = _parse_rfc3339(nbf), _parse_rfc3339(exp)
     if from_time is None or to_time is None or not from_time < to_time or (to_time - from_time).total_seconds() > 300:
         return "agent intent must use canonical UTC times within five minutes"
-    if action["reversibility"] == "irreversible" and sig_alg == "AUTO_APPROVED":
-        return "irreversible agent action requires a human signature"
     return None
 
 
@@ -733,6 +820,20 @@ def _signer_class_problem(requirement: Dict[str, Any]) -> "str | None":
     return None
 
 
+#: Shared by every verifier port; ``expected['nonce']`` is the one API name in it
+#: (packages/mcp-schemas/vectors/api-name-hints.json).
+EXPECTED_NONCE_REQUIRED_REASON = (
+    "expected['nonce'] is required — it must be the challenge YOU issued (DIV §5 step 10)"
+)
+
+_ABSENT_FIELD = object()
+
+
+def _sorted_js(values) -> List[str]:
+    """Sorted by UTF-16 code unit, as the reference's ``Array#sort`` orders strings."""
+    return sorted(values, key=lambda v: v.encode("utf-16-be", "surrogatepass"))
+
+
 INVALID_QUORUM_REASON = (
     "signed requirement.requiredApprovals must be an integer of at least 1 (DIV §4.3.2)"
 )
@@ -747,8 +848,46 @@ def _quorum_problem(requirement: Dict[str, Any]) -> "str | None":
     deliberately: in Python ``True`` is an ``int``, and a quorum of ``True`` is not a quorum of 1.
     """
     required = requirement.get("requiredApprovals")
-    if not isinstance(required, int) or isinstance(required, bool) or required < 1:
+    # Number.isInteger: JSON 1.0 is the integer 1, 1.5 is not; a bool is not a number at all.
+    if (
+        not _is_json_number(required)
+        or (isinstance(required, float) and not (math.isfinite(required) and required.is_integer()))
+        or required < 1
+    ):
         return INVALID_QUORUM_REASON
+    return None
+
+
+def _is_json_number(value: Any) -> bool:
+    """``typeof value === "number"`` for parsed JSON (a bool is an int in Python, not a number here)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _valid_did(value: Any) -> bool:
+    if not isinstance(value, str) or not value.startswith("did:") or len(value) <= 4:
+        return False
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) <= 4096 and not any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value)
+
+
+def _valid_signer_exclusions(value: Any) -> bool:
+    return isinstance(value, list) and all(_valid_did(did) for did in value)
+
+
+def _identity_extensions_problem(requester: Dict[str, Any], requirement: Dict[str, Any]) -> "str | None":
+    # Present-but-null is malformed, not absent: the reference refuses it at canonicalization.
+    if "credentialIssuerDid" in requester and not _valid_did(requester["credentialIssuerDid"]):
+        return "signed requester.credentialIssuerDid must be a non-empty DID"
+    if "excludedSignerDids" not in requirement:
+        return None
+    excluded = requirement.get("excludedSignerDids")
+    if not _valid_signer_exclusions(excluded):
+        return "signed requirement.excludedSignerDids must be an array of valid DIDs"
+    if len(excluded) != len(set(excluded)):
+        return "signed requirement.excludedSignerDids must not contain duplicates"
     return None
 
 
@@ -766,47 +905,62 @@ def _requirement_floor_problem(requirement: Dict[str, Any], expected: Any) -> "s
     ``{"requiredApprovals": 1, "requesterCannotApprove": False}`` alone and it verifies.
 
     ``expected["requirement"]`` (optional, STRONGLY RECOMMENDED) is
-    ``{"requiredApprovals": int >= 1, "requesterCannotApprove": bool, "requireHardwareKey": bool}``
-    (both flags default False). Only strictly weaker signed values are refused. Absent means "no
+    ``{"requiredApprovals": int >= 1, "requesterCannotApprove": bool, "requireHardwareKey": bool,
+    "requireEnrolledDevice": bool}`` (every flag defaults False). Only strictly weaker signed values are refused. Absent means "no
     floor" (legacy behaviour); a malformed floor fails CLOSED rather than silently meaning "no floor".
     """
     floor = expected.get("requirement") if isinstance(expected, dict) else None
     if floor is None:
         return None
+    # Fails CLOSED on a malformed floor, in one reason, as in the reference. A repeated DID in its
+    # exclusions is accepted: the floor is a set the signed exclusions must cover.
     required = floor.get("requiredApprovals") if isinstance(floor, dict) else None
-    flags = [floor.get(k, False) for k in ("requesterCannotApprove", "requireHardwareKey")] if isinstance(floor, dict) else []
     if (
-        not isinstance(required, int) or isinstance(required, bool) or required < 1
-        or not all(isinstance(f, bool) for f in flags)
+        not isinstance(floor, dict)
+        or not _is_json_number(required)
+        or (isinstance(required, float) and not (math.isfinite(required) and required.is_integer()))
+        or required < 1
+        or ("requesterCannotApprove" in floor and not isinstance(floor["requesterCannotApprove"], bool))
+        or ("requireHardwareKey" in floor and not isinstance(floor["requireHardwareKey"], bool))
+        or ("requireEnrolledDevice" in floor and not isinstance(floor["requireEnrolledDevice"], bool))
+        or ("excludedSignerDids" in floor and not _valid_signer_exclusions(floor["excludedSignerDids"]))
     ):
-        return ("expected.requirement is malformed: requiredApprovals must be an integer of at least 1 "
+        return ("expected['requirement'] is malformed: requiredApprovals must be an integer of at least 1 "
                 "and the flags booleans")
-    signed = requirement.get("requiredApprovals")
+    if "excludedSignerDids" in floor:
+        signed_excluded = requirement.get("excludedSignerDids")
+        if not _valid_signer_exclusions(signed_excluded) or not all(
+            did in signed_excluded for did in floor["excludedSignerDids"]
+        ):
+            return f"{WEAKER_REQUIREMENT_REASON}: it omits a required signer exclusion"
+    signed = requirement.get("requiredApprovals", 0)
     if signed < required:
-        return (f"{WEAKER_REQUIREMENT_REASON}: it requires {signed} approval(s), the policy {required} "
-                "(DIV §5 step 3d)")
+        return (f"{WEAKER_REQUIREMENT_REASON}: it requires {_js_number_text(signed)} approval(s), the policy "
+                f"{_js_number_text(required)} (DIV §5 step 3d)")
     if floor.get("requesterCannotApprove") is True and requirement.get("requesterCannotApprove") is not True:
         return f"{WEAKER_REQUIREMENT_REASON}: it does not forbid the requester approving (DIV §5 step 3d)"
     if floor.get("requireHardwareKey") is True and requirement.get("requireHardwareKey") is not True:
         return f"{WEAKER_REQUIREMENT_REASON}: it does not require a hardware key (DIV §5 step 3d)"
+    if floor.get("requireEnrolledDevice") is True and requirement.get("requireEnrolledDevice") is not True:
+        return (f"{WEAKER_REQUIREMENT_REASON}: it does not require an enrolled approver device "
+                "(DIV §5 step 3d)")
     return None
 
 
-def _binding_fields_problem(expected: Dict[str, Any], artifact: str) -> "str | None":
+def _binding_fields_problem(expected: Dict[str, Any]) -> "str | None":
     """Require the caller to state ``actionType`` and ``params`` (DIV §4.4.1).
 
     Together with ``target`` these are the security-binding fields, which "MUST come exclusively
     from the Relying Party's own runtime during reconstruction". Defaulting an ABSENT key to
-    ``""``/``{}`` — which this did — rebuilt a payload bound to nothing, so a receipt minted with
-    those same empty values verified against an expectation that never named the action. The TS
-    reference cannot reach that state: ``stableStringify(undefined)`` throws and the rebuild is
-    refused. An explicitly written ``""``/``{}`` is still accepted; only omission is refused.
+    ``""``/``{}`` rebuilt a payload bound to nothing. The reference refuses the same omission at
+    reconstruction, where ``stableStringify(undefined)`` throws; this is its exact text. An
+    explicitly written ``""``/``{}`` is still accepted; only omission is refused.
     """
-    for key, label in (("actionType", "the action being executed"), ("params", "its parameters")):
+    for key in ("actionType", "params"):
         if key not in expected:
             return (
-                f"expected['{key}'] is required — {label} MUST come from YOUR runtime, not from the "
-                f"{artifact} (DIV §4.4.1); pass it explicitly even when it is empty"
+                "expected['params'] is not canonicalizable: undefined cannot be canonicalized "
+                "(RFC 8785 covers JSON data only)"
             )
     return None
 
@@ -842,35 +996,238 @@ def requires_hardware_credential(requirement: Dict[str, Any]) -> bool:
         requirement.get("requireHardwareKey") is True or (isinstance(aaguids, list) and len(aaguids) > 0)))
 
 
+def _js_parse_object(canonical: Any) -> Dict[str, Any]:
+    """The reference's ``parseField`` view of the signed bytes: a JSON object's members, or nothing.
+
+    Unparseable bytes, or JSON that is not an object, yield an empty dict, so every field reads as
+    absent and the version check refuses them first — exactly where the reference refuses them.
+    """
+    if not isinstance(canonical, str):
+        return {}
+    try:
+        parsed = json.loads(canonical, parse_constant=_refuse_json_constant)
+    except Exception:  # noqa: BLE001 - unparseable bytes carry no fields
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _refuse_json_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _js_number_text(value: Any) -> str:
+    """A JSON number as JavaScript prints it in a template string (``2.0`` is ``2``)."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return json.dumps(value) if _is_json_number(value) else str(value)
+
+
+def _payload_version(payload: Dict[str, Any]) -> Any:
+    version = payload.get("v")
+    return version if _is_json_number(version) else 0
+
+
 def _verify_tenant_binding(
     payload: Dict[str, Any], expected: Dict[str, Any], explicit_tenant_id: Optional[str]
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Bind DIV v2 to caller-owned tenant context without ever inferring it from the artifact."""
-    version = payload.get("v")
-    if type(version) is not int or version not in (DIV_VERSION, DIV_TENANT_BOUND_VERSION):
-        return None, "unsupported DIV payload version"
+    """Bind DIV v2 to caller-owned tenant context without ever inferring it from the artifact.
 
-    map_supplied = "tenantId" in expected
+    The reference's ``checkTenantBinding``. The expected tenant comes from ``expected_tenant_id`` or
+    ``expected['tenantId']`` (present means supplied); supplying both with different values is a
+    Python-only refusal, checked first.
+    """
+    map_supplied = isinstance(expected, dict) and "tenantId" in expected
     if explicit_tenant_id is not None and map_supplied and expected.get("tenantId") != explicit_tenant_id:
         return None, "expected_tenant_id conflicts with expected['tenantId']"
     supplied = explicit_tenant_id is not None or map_supplied
-    expected_tenant = explicit_tenant_id if explicit_tenant_id is not None else expected.get("tenantId")
-
+    expected_tenant = explicit_tenant_id if explicit_tenant_id is not None else (
+        expected.get("tenantId") if map_supplied else None)
+    version = _payload_version(payload)
     if version == DIV_VERSION:
-        if "tenantId" in payload:
-            return None, "legacy DIV v1 payload must not carry tenantId"
         if supplied:
-            return None, "legacy DIV v1 payload is not tenant-bound and cannot satisfy an expected tenant"
+            return None, "legacy DIV v1 payload cannot be verified with an expected tenantId"
         return None, None
-
-    tenant_id = payload.get("tenantId")
-    if not isinstance(tenant_id, str) or tenant_id == "":
-        return None, "DIV v2 payload requires a non-empty tenantId"
-    if not supplied or not isinstance(expected_tenant, str) or expected_tenant == "":
-        return None, "DIV v2 verification requires an independently supplied expected tenant"
-    if tenant_id != expected_tenant:
-        return None, "payload tenantId does not match the expected tenant"
+    if version != DIV_TENANT_BOUND_VERSION:
+        shown = _js_number_text(version) if version else "unparseable"
+        return None, f"unsupported DIV payload version ({shown})"
+    if not isinstance(expected_tenant, str) or expected_tenant == "":
+        return None, "expected['tenantId'] is required for tenant-bound DIV v2 payloads"
+    signed = payload.get("tenantId")
+    if not isinstance(signed, str) or signed == "":
+        return None, "tenant-bound DIV v2 payload is missing a non-empty tenantId"
+    if signed != expected_tenant:
+        return None, "receipt was signed for a different tenant"
     return expected_tenant, None
+
+
+def _rfc3339_ms(value: Any) -> Optional[int]:
+    """``parseRfc3339Ms``: epoch milliseconds of a strict RFC 3339 timestamp, or None. Sub-millisecond
+    digits are dropped, as a JavaScript Date drops them."""
+    parsed = _parse_rfc3339(value)
+    if parsed is None:
+        return None
+    return (parsed - _EPOCH) // timedelta(milliseconds=1)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _now_ms(as_of: "datetime | None") -> int:
+    now = as_of if as_of is not None else datetime.now(timezone.utc)
+    return (now.astimezone(timezone.utc) - _EPOCH) // timedelta(milliseconds=1)
+
+
+def _to_fixed1(value: float) -> str:
+    """``Number#toFixed(1)``: the double's exact value, a tie rounding away from zero."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    return str(Decimal(value).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+
+
+def _js_truthy(value: Any) -> bool:
+    """JavaScript truthiness: ``[]`` and ``{}`` are truthy there."""
+    if value is None or value is False:
+        return False
+    if _is_json_number(value):
+        return value != 0 and value == value
+    if isinstance(value, str):
+        return value != ""
+    return True
+
+
+def _requirement_for_rebuild(requirement: Dict[str, Any], signer_class: str) -> Dict[str, Any]:
+    """The signed requirement normalized exactly as the reference rebuilds it."""
+    aaguids = requirement.get("allowedAaguids")
+    rebuilt = {
+        "requiredApprovals": requirement.get("requiredApprovals"),
+        "requireHardwareKey": requirement.get("requireHardwareKey") is True,
+        "allowedAaguids": aaguids if isinstance(aaguids, list) else [],
+        "requesterCannotApprove": requirement.get("requesterCannotApprove") is True,
+        "signerClass": signer_class,
+    }
+    if "excludedSignerDids" in requirement:
+        rebuilt["excludedSignerDids"] = requirement["excludedSignerDids"]
+    # Only ever reached with the field absent or exactly True on an ordinary intent: the structural
+    # check (DIV §5 step 3e) refuses every other shape first.
+    if requirement.get("requireEnrolledDevice") is True:
+        rebuilt["requireEnrolledDevice"] = True
+    return rebuilt
+
+
+def _signed_requirement_problem(
+    requirement: Dict[str, Any], requester: Dict[str, Any], expected: Any, ordinary: bool
+) -> Optional[str]:
+    """DIV §4.3.2 + §5 steps 3e/3d, in the reference's order: quorum minimum, identity extensions,
+    signer class, the ``requireEnrolledDevice`` structure, then the caller's floor. ``ordinary`` is
+    whether the payload type is ``div-intent-verification`` (the only kind that may carry the field)."""
+    return (
+        _quorum_problem(requirement)
+        or _identity_extensions_problem(requester, requirement)
+        or _signer_class_problem(requirement)
+        or _enrolled_device_structure_problem(requirement, ordinary)
+        or _requirement_floor_problem(requirement, expected)
+    )
+
+
+def _count_witnesses(
+    receipt: Dict[str, Any],
+    approvers: Any,
+    requirement: Dict[str, Any],
+    requester: Dict[str, Any],
+    verify_args: tuple,
+    four_eyes: str,
+    restrict_to=None,
+    enrolled_devices: Optional[set] = None,
+) -> Tuple[Optional[set], List[str], Optional[str]]:
+    """Count DISTINCT approvers whose signature verifies under a key YOU trust (the reference's loop,
+    shared by approval, delegation and agent-authority verification).
+
+    Returns ``(signers, failures, refusal)``; ``refusal`` is set when an excluded identity's keys
+    could not be resolved (the whole verification refuses). ``four_eyes`` formats the four-eyes
+    failure with the signer DID. ``enrolled_devices`` (approval receipts under a signed
+    ``requireEnrolledDevice`` only) is the fingerprint set of the caller's enrolled device keys.
+    """
+    witnesses = _witnesses_of(receipt)
+    verified: set = set()
+    counted: Dict[bytes, str] = {}
+    failures: List[str] = []
+    excluded = _excluded_identity_dids(requirement, requester)
+    seed_problem = _seed_excluded_signing_keys(counted, approvers if isinstance(approvers, dict) else {}, excluded)
+    if seed_problem:
+        return None, [], seed_problem
+    for witness in witnesses:
+        witness = witness if isinstance(witness, dict) else {}
+        candidates, reason = _candidate_keys(approvers, witness, restrict_to)
+        if reason is not None:
+            failures.append(reason)
+            continue
+        matched = None
+        matched_key = None
+        last_reason = "signature does not verify against any trusted approver key"
+        for key, identity in candidates:
+            ok, why = _verify_witness(witness, key, receipt.get("canonicalPayload"), *verify_args)
+            if ok:
+                matched, matched_key = identity, key
+                break
+            last_reason = why
+        if matched is None:
+            failures.append(last_reason)
+            continue
+        if requires_hardware_credential(requirement) and witness.get("sigAlg") != "WEBAUTHN":
+            failures.append(
+                f"signer {witness.get('signerDid')} used a bare key, but the signed policy requires "
+                "a hardware-backed WebAuthn credential"
+            )
+            continue
+        if requirement.get("requireHardwareKey") is True:
+            synced = _backup_flags_problem(witness)
+            if synced:
+                failures.append(synced)
+                continue
+        # DIV §5 step 7: under requireEnrolledDevice only an ES256 witness under one of the caller's
+        # enrolled device keys counts. The key compared is the TRUSTED one it verified under.
+        if enrolled_devices is not None and (
+            witness.get("sigAlg") == "WEBAUTHN" or _key_fingerprint(matched_key) not in enrolled_devices
+        ):
+            failures.append(
+                f"signer {witness.get('signerDid')} did not sign with an enrolled approver device key, "
+                "but the signed policy requires one"
+            )
+            continue
+        signer_did = witness.get("signerDid")
+        excluded_signed = requirement.get("excludedSignerDids")
+        if (
+            requirement.get("requesterCannotApprove") is True
+            and signer_did is not None
+            and (signer_did == requester.get("did") or signer_did == requester.get("credentialIssuerDid"))
+        ) or (isinstance(excluded_signed, list) and signer_did in excluded_signed):
+            failures.append(four_eyes.format(did=signer_did))
+            continue
+        shared = _shared_key_problem(counted, matched_key, matched)
+        if shared:
+            failures.append(shared)
+            continue
+        verified.add(matched)
+    return verified, failures, None
+
+
+def _key_only_problem(requirement: Dict[str, Any], approvers: Any) -> Optional[str]:
+    """Anchor shape vs signed policy, decided before counting (the reference's position)."""
+    key_set = isinstance(approvers, dict) and "publicKeys" in approvers
+    if requirement["requiredApprovals"] > 1 and key_set:
+        return "multi-approver quorum requires a DID-mode trust anchor (DIV §5 step 3b)"
+    if (requirement.get("requesterCannotApprove") is True or bool(requirement.get("excludedSignerDids"))) and key_set:
+        return KEY_ONLY_FOUR_EYES_REASON
+    return None
+
+
+def _witness_bound_problem(receipt: Dict[str, Any], artifact: str) -> Optional[str]:
+    witnesses = _witnesses_of(receipt)
+    if not witnesses:
+        return f"{artifact} missing signature material"
+    if len(witnesses) > MAX_WITNESSES:
+        return f"{artifact} carries {len(witnesses)} witnesses, above the {MAX_WITNESSES} this verifier will process"
+    return None
 
 
 @_never_raises
@@ -914,6 +1271,15 @@ def verify_approval_receipt(
     refused (DIV §5 step 3d). Without it, "quorum met" means only "the quorum the signers stated".
     Under a delegation pass the ORDINARY rule; the delegated quorum must already be at least as strict.
 
+    ENROLLED APPROVER DEVICES (DIV §4.3.2). When the signed requirement sets
+    ``requireEnrolledDevice``, pass ``expected["enrolledDeviceKeys"]`` — the enrolled device keys YOU
+    trust (base64 SPKI or COSE), from your own enrollment records, e.g. a console trust-anchor
+    export's (:func:`trust_anchor_enrolled_device_keys`). A witness then counts only if it is ES256
+    and verified under one of them, and verification is refused without the list. Each key must
+    ALSO be a trusted approver key in ``approvers``: the list narrows, it never adds trust. Add
+    ``"requireEnrolledDevice": True`` to ``expected["requirement"]`` to refuse a receipt whose signed
+    policy dropped the requirement.
+
     Expiry (DIV §5.8/§6.2) is enforced fail-closed by default; pass allow_expired=True ONLY for
     post-hoc audit re-verification. WEBAUTHN receipts additionally require expected_origin and
     expected_rp_id — without them an assertion harvested at any relying party would verify.
@@ -928,15 +1294,10 @@ def verify_approval_receipt(
     ``delegation`` is a delegation ALREADY verified by :func:`verify_delegation`, substituting the
     eligible approver set and quorum for this one verification (DIV §5a.6). It narrows, never widens.
     """
-    canonical_payload = receipt.get("canonicalPayload", "")
-    try:
-        payload_data = json.loads(canonical_payload)
-    except Exception:
-        return {"ok": False, "reason": "malformed canonicalPayload"}
-    if not isinstance(payload_data, dict):
-        return {"ok": False, "reason": "malformed canonicalPayload"}
-    nonce = payload_data.get("nonce", "")
-
+    canonical_payload = receipt.get("canonicalPayload") if isinstance(receipt, dict) else None
+    receipt = receipt if isinstance(receipt, dict) else {}
+    expected = expected if isinstance(expected, dict) else {}
+    payload_data = _js_parse_object(canonical_payload)
     tenant_id, tenant_problem = _verify_tenant_binding(payload_data, expected, expected_tenant_id)
     if tenant_problem:
         return {"ok": False, "reason": tenant_problem}
@@ -951,8 +1312,21 @@ def verify_approval_receipt(
                       "verify_delegation and pass the result as delegation=, together with an offline "
                       "approval signed by the delegated operators",
         }
+    # An agent authority and a platform hash-only intent are refused with their own reasons, so the
+    # holder is pointed at the right verifier.
+    if payload_type == DIV_AGENT_AUTHORITY_TYPE:
+        return {
+            "ok": False,
+            "reason": "this is an agent authority, which authorizes no action on its own — verify it with "
+                      "verify_agent_authority; execution still requires an approval receipt",
+        }
+    if payload_type == DIV_PLATFORM_INTENT_TYPE:
+        return {
+            "ok": False,
+            "reason": "this is a platform hash-only intent (DIV §5c) — verify it with verify_platform_receipt",
+        }
     # A DEWP execution-evidence statement (DEWP §4.7) is a source's observation AFTER execution, not
-    # an approval. Refused with its own reason, like the other non-approval kinds.
+    # an approval.
     if payload_type == _DEWP_EXECUTION_EVIDENCE_TYPE:
         return {
             "ok": False,
@@ -968,65 +1342,52 @@ def verify_approval_receipt(
             "reason": "this is an offline approval; pass allow_offline=True at the specific call site "
                       "permitted to run under one",
         }
-    # A delegation only ever substitutes the approver set for an OFFLINE proof. Accepting it against an
-    # ordinary gateway-mediated receipt would silently replace the quorum the gateway enforced.
+    # A delegation only ever substitutes the approver set for an OFFLINE proof.
     if delegation is not None and not offline:
         return {"ok": False, "reason": "a delegation can only substitute the approver set for an offline approval"}
 
-    # FAIL CLOSED on a missing target or nonce, mirroring verify_delegation and the TS reference:
-    # every caller of this package is untyped, and defaulting to the receipt's OWN values would have
-    # the receipt vouch for its own scope (DIV Target Isolation) or its own challenge (DIV §5 — a
-    # stateless verifier MUST require the caller to name the nonce being redeemed).
-    if not expected.get("target"):
-        return {
-            "ok": False,
-            "reason": "expected['target'] is required — it must be YOUR target identifier, asserted "
-                      "independently of the receipt (DIV Target Isolation)",
-        }
+    # Bind the receipt to the challenge the caller is redeeming, before anything else. Naming that
+    # challenge is the caller's job (DIV §5 steps 10-11): an omitted or empty nonce is refused rather
+    # than compared, or a payload signed over an empty nonce would satisfy a caller that issued none.
     if not isinstance(expected.get("nonce"), str) or not expected["nonce"]:
-        return {
-            "ok": False,
-            "reason": "expected['nonce'] is required — the caller MUST name the challenge being "
-                      "redeemed (DIV §5); a receipt cannot vouch for its own nonce",
-        }
-    binding_problem = _binding_fields_problem(expected, "receipt")
-    if binding_problem:
-        return {"ok": False, "reason": binding_problem}
-
-    # Bind the receipt to the challenge the caller is redeeming, before anything else.
-    if nonce != expected.get("nonce"):
+        return {"ok": False, "reason": EXPECTED_NONCE_REQUIRED_REASON}
+    nonce = payload_data.get("nonce", "")
+    if nonce != expected["nonce"]:
         return {"ok": False, "reason": "receipt is for a different challenge"}
 
     # Rebuild the expected payload (DIV Local Payload Reconstruction). target/actionType/params come
     # from what YOU are about to execute; display/requester/nonce/expiresAt are taken from the receipt
     # and MUST byte-match the signed bytes below, so trusting them for the rebuild is not circular.
     requester = receipt.get("requester")
-    if not requester:
+    if not _js_truthy(requester):
         return {"ok": False, "reason": "receipt missing requester"}
-    approvers = expected.get("approvers")
-    if not isinstance(approvers, dict) or not (approvers.get("publicKeys") or approvers.get("dids")):
+    requester_fields = requester if isinstance(requester, dict) else {}
+    if delegation is not None and requester_fields.get("did") != delegation.get("requesterDid"):
         return {
             "ok": False,
-            "reason": "expected['approvers'] is required — the Approver key MUST come from your own "
-                      "trust policy, never from the receipt (DIV Invariant 3)",
+            "reason": "offline approval was requested by a different principal than the delegation",
         }
     agent_intent = "agent" in payload_data
     agent_context = expected.get("agentContext")
-    if agent_intent and not isinstance(agent_context, dict):
+    if agent_intent and not _js_truthy(agent_context):
         return {"ok": False, "reason": "agent receipt requires independently asserted PEP context"}
-    if not agent_intent and agent_context is not None:
+    if not agent_intent and _js_truthy(agent_context):
         return {"ok": False, "reason": "agent context was expected but is absent from the signed payload"}
     expires_at = payload_data.get("exp" if agent_intent else "expiresAt")
     if not isinstance(expires_at, str) or not expires_at:
         return {"ok": False, "reason": "receipt missing expiration"}
     if agent_intent:
-        context_problem = _validate_agent_context(agent_context, expires_at, receipt.get("sigAlg"))
+        context_problem = _validate_agent_context(agent_context, expires_at)
         if context_problem:
             return {"ok": False, "reason": "invalid independently asserted agent context: " + context_problem}
-        agent = agent_context.get("agent")
-        if isinstance(agent, dict) and agent.get("delegatedBy") is not None:
+        if _rfc3339_ms(agent_context.get("nbf")) > _now_ms(as_of) + clock_skew_seconds * 1000:
+            return {"ok": False, "reason": "agent approval is not valid yet"}
+        if agent_context["action"]["reversibility"] == "irreversible" and receipt.get("sigAlg") == "AUTO_APPROVED":
+            return {"ok": False, "reason": "irreversible agent action requires a human signature"}
+        delegated_by = agent_context["agent"].get("delegatedBy")
+        if delegated_by:
             requester_did = expected.get("requesterDid")
-            if not isinstance(requester_did, str) or not requester_did or not agent_authority_chain:
+            if not _js_truthy(requester_did) or agent_authority_chain is None:
                 return {"ok": False, "reason": "delegated agent receipt requires a trusted root-to-leaf authority chain"}
             authority = verify_agent_delegation_chain(
                 agent_authority_chain,
@@ -1035,7 +1396,7 @@ def verify_approval_receipt(
                     "target": expected.get("target"),
                     "actionType": expected.get("actionType"),
                     "agentDid": requester_did,
-                    "delegatedBy": agent.get("delegatedBy"),
+                    "delegatedBy": delegated_by,
                 },
                 expected_origin=expected_origin,
                 expected_rp_id=expected_rp_id,
@@ -1046,80 +1407,66 @@ def verify_approval_receipt(
                 clock_skew_seconds=clock_skew_seconds,
             )
             if not authority.get("ok"):
-                return authority
-        nbf = _parse_rfc3339(agent_context.get("nbf"))
-        expiry = _parse_rfc3339(expires_at)
-        now = as_of or datetime.now(timezone.utc)
-        if nbf.timestamp() > now.timestamp() + clock_skew_seconds:
-            return {"ok": False, "reason": "agent approval is not valid yet"}
-    # The requirement is part of the SIGNED bytes, so a third party cannot alter it: a forged value
-    # changes the string and fails the byte comparison below. It does NOT bind the signers themselves
-    # — they authored it — which is why step 3d compares it against expected["requirement"].
+                return {"ok": False, "reason": authority.get("reason")}
+    # FAIL CLOSED on a missing target: defaulting to the receipt's OWN target would have the receipt
+    # vouch for its own scope (DIV Invariant 5, Target Isolation).
+    if not isinstance(expected.get("target"), str) or not expected["target"]:
+        return {
+            "ok": False,
+            "reason": "expected['target'] is required — it must be YOUR target identifier, asserted "
+                      "independently of the receipt (DIV Target Isolation)",
+        }
+    approvers = expected.get("approvers")
+    if not _js_truthy(approvers):
+        return {
+            "ok": False,
+            "reason": "expected['approvers'] is required — the Approver key MUST come from your own "
+                      "trust policy, never from the receipt (DIV Invariant 3)",
+        }
+    # The requirement is part of the SIGNED bytes, so a third party cannot alter it. It does NOT bind
+    # the signers themselves — they authored it — which is why step 3d compares it against
+    # expected["requirement"].
     requirement = payload_data.get("requirement")
-    if not isinstance(requirement, dict) or not isinstance(requirement.get("requiredApprovals"), int):
+    if not isinstance(requirement, dict) or not _is_json_number(requirement.get("requiredApprovals")):
         return {"ok": False, "reason": "receipt payload is missing the signed approval requirement"}
-    quorum_problem = _quorum_problem(requirement)
-    if quorum_problem:
-        return {"ok": False, "reason": quorum_problem}
-    signer_class_problem = _signer_class_problem(requirement)
-    if signer_class_problem:
-        return {"ok": False, "reason": signer_class_problem}
-    floor_problem = _requirement_floor_problem(requirement, expected)
-    if floor_problem:
-        return {"ok": False, "reason": floor_problem}
+    problem = _signed_requirement_problem(requirement, requester_fields, expected, not offline)
+    if problem:
+        return {"ok": False, "reason": problem}
     # DIV §5-step-3c. Before Local Payload Reconstruction, so an unsupported payload shape does not
     # surface as a params mismatch.
     evidence_problem = _evidence_problem(payload_data)
     if evidence_problem:
         return {"ok": False, "reason": evidence_problem}
+    now_ms = _now_ms(as_of)
+    skew_ms = clock_skew_seconds * 1000
     # Offline proofs carry challengedAt so the validity WINDOW can be bounded here, not merely at mint.
     challenged_at = ""
     if offline:
         challenged_at = payload_data.get("challengedAt")
         if not isinstance(challenged_at, str) or not challenged_at:
             return {"ok": False, "reason": "offline proof is missing challengedAt"}
-        challenged = _parse_rfc3339(challenged_at)
-        if challenged is None:
+        challenged_ms = _rfc3339_ms(challenged_at)
+        if challenged_ms is None:
             return {"ok": False, "reason": "challengedAt is not a valid RFC3339 timestamp"}
-        # An unparseable expiresAt must be refused HERE rather than skipping the window cap and
-        # relying on the expiry check further down — that check is disabled by allow_expired, so the
-        # allow_offline + allow_expired combination (the documented forensic re-verification mode,
-        # and the only mode under which an offline proof is examined at all) left the cap unenforced
-        # on a proof whose window could not be computed at all.
-        #
-        # expiresAt is inside the signed bytes, but an offline proof is minted by whoever constructs
-        # it and the verifier reconstructs the payload from the receipt's OWN expiresAt, so any
-        # string round-trips. Measured before this fix: the ES5 extended-year form
-        # "+002036-01-01T00:00:00.000Z" — which Date.parse accepts and datetime.fromisoformat does
-        # not — passed a 10-year window against a 60-minute cap. DIV §5a.3 makes the window the
-        # entire revocation story for an offline proof (an offline relying party has no channel to
-        # recall one), so an unbounded window turns a 60-minute incident credential into a permanent
-        # bearer capability.
-        expiry_probe = _parse_rfc3339(expires_at)
-        if expiry_probe is None:
+        # An unparseable expiresAt is refused HERE rather than skipping the window cap: the expiry
+        # check further down is disabled by allow_expired.
+        expiry_ms = _rfc3339_ms(expires_at)
+        if expiry_ms is None:
             return {"ok": False, "reason": "expiresAt is not a valid RFC3339 timestamp"}
-        window_minutes = (expiry_probe.timestamp() - challenged.timestamp()) / 60.0
-        if window_minutes < 0:
-            return {"ok": False, "reason": "offline proof expires before it was challenged"}
+        window_minutes = (expiry_ms - challenged_ms) / 60_000
         if window_minutes > MAX_OFFLINE_WINDOW_MINUTES:
             return {
                 "ok": False,
-                "reason": f"offline window is {window_minutes:.1f} minutes, over the "
+                "reason": f"offline window is {_to_fixed1(window_minutes)} minutes, over the "
                           f"{MAX_OFFLINE_WINDOW_MINUTES}-minute maximum",
             }
-        # The cap above bounds the window's WIDTH; this bounds its POSITION (DIV §5a.3 rule 3).
-        # Without it a proof challenged for a date years out, with a compliant 60-minute window,
-        # verifies today and keeps verifying until that date — the pre-signed bearer capability
-        # §5a.1 rejects. NOT gated on allow_expired: that override re-examines a proof that WAS
-        # valid and has lapsed, and says nothing about one dated in the future.
-        now = as_of or datetime.now(timezone.utc)
-        if challenged.timestamp() > now.timestamp() + clock_skew_seconds:
+        if window_minutes < 0:
+            return {"ok": False, "reason": "offline proof expires before it was challenged"}
+        # The cap bounds the window's WIDTH; this bounds its POSITION (DIV §5a.3 rule 3). NOT gated on
+        # allow_expired, which re-examines a proof that WAS valid and has lapsed.
+        if challenged_ms > now_ms + skew_ms:
             return {"ok": False, "reason": "offline proof is challenged in the future (DIV §5a.3)"}
-        # A hardware-key policy CANNOT be satisfied offline (DIV §5a.3 step 4). WebAuthn needs a secure
-        # context and an RP ID an offline signing surface will not match, so an offline witness is
-        # always a bare key. Accepting the proof anyway would silently downgrade the policy the approver
-        # attested to, so it is refused instead — fail closed, and say why. A non-empty
-        # authenticator-model allowlist is the same class of policy: a bare key has no model at all.
+        # A hardware-key (or authenticator-model) policy cannot be satisfied offline (DIV §5a.3 step 4).
         if requires_hardware_credential(requirement):
             return {
                 "ok": False,
@@ -1128,98 +1475,98 @@ def verify_approval_receipt(
                           "(DIV §5a.3)",
             }
 
-    # A delegation substitutes WHO may approve and HOW MANY, and nothing else (DIV §5a.6). Every
-    # agreement check is on the SIGNED bytes of both proofs, so neither can widen the other.
+    # A delegation substitutes WHO may approve and HOW MANY, and nothing else (DIV §5a.6).
     delegated_to = None
     delegated_quorum = None
     if delegation is not None:
         if delegation.get("tenantId") != tenant_id:
-            return {
-                "ok": False,
-                "reason": "delegation and approval belong to different tenants or DIV versions",
-            }
-        if not isinstance(requester, dict) or requester.get("did") != delegation.get("requesterDid"):
-            return {
-                "ok": False,
-                "reason": "offline approval was requested by a different principal than the delegation",
-            }
-        delegation_expiry = _parse_rfc3339(delegation.get("expiresAt"))
-        if delegation_expiry is None:
+            return {"ok": False, "reason": "delegation and approval belong to different tenants"}
+        delegation_expiry_ms = _rfc3339_ms(delegation.get("expiresAt"))
+        if delegation_expiry_ms is None:
             return {"ok": False, "reason": "delegation expiresAt is not a valid RFC3339 timestamp"}
-        if not allow_expired:
-            now = as_of or datetime.now(timezone.utc)
-            if now.timestamp() > delegation_expiry.timestamp() + clock_skew_seconds:
-                return {
-                    "ok": False,
-                    "reason": "delegation has expired (pass allow_expired=True for audit re-verification)",
-                }
+        if not allow_expired and now_ms > delegation_expiry_ms + skew_ms:
+            return {
+                "ok": False,
+                "reason": "delegation has expired (pass allow_expired=True for audit re-verification)",
+            }
         if delegation.get("target") != expected.get("target"):
             return {"ok": False, "reason": "the delegation was issued for a different target"}
         if delegation.get("actionType") != expected.get("actionType"):
             return {"ok": False, "reason": "the delegation was issued for a different actionType"}
-        if stable_stringify(delegation.get("params", {})) != stable_stringify(expected.get("params", {})):
+        try:
+            delegation_params = stable_stringify(delegation.get("params"))
+            executing_params = stable_stringify(expected.get("params"))
+        except (NonCanonicalValue, RecursionError) as exc:
+            return {"ok": False, "reason": f"params are not canonicalizable: {exc}"}
+        if delegation_params != executing_params:
             return {"ok": False, "reason": "the delegation was issued for different params"}
         # The offline payload's signed quorum must equal the delegated one, so the operators signed the
         # policy their signatures are being counted toward rather than a different one.
         if requirement.get("requiredApprovals") != delegation.get("delegatedQuorum"):
             return {
                 "ok": False,
-                "reason": f"offline proof declares {requirement.get('requiredApprovals')} required "
-                          f"approval(s) but the delegation delegates a quorum of "
-                          f"{delegation.get('delegatedQuorum')}",
+                "reason": f"offline proof declares {_js_number_text(requirement.get('requiredApprovals'))} "
+                          f"required approval(s) but the delegation delegates a quorum of "
+                          f"{_js_number_text(delegation.get('delegatedQuorum'))}",
             }
         delegated_to = list(delegation.get("delegatedTo") or [])
         delegated_quorum = delegation.get("delegatedQuorum")
 
-    if offline:
-        recomputed = canonical_offline_intent_payload(
-            target=expected.get("target", ""),
-            action_type=expected.get("actionType", ""),
-            display=receipt.get("actionDescription", ""),
-            params=expected.get("params", {}),
-            requester=requester,
-            requirement=requirement,
-            nonce=nonce,
-            challenged_at=challenged_at,
-            expires_at=expires_at,
-            **_tenant_builder_kwargs(tenant_id),
-        )
-    else:
-        recomputed = canonical_intent_payload(
-            target=expected.get("target", ""),
-            action_type=expected.get("actionType", ""),
-            display=receipt.get("actionDescription", ""),
-            params=expected.get("params", {}),
-            requester=requester,
-            requirement=requirement,
-            nonce=nonce,
-            expires_at=expires_at,
-            agent_context=agent_context if agent_intent else None,
-            **_tenant_builder_kwargs(tenant_id),
-        )
+    binding_problem = _binding_fields_problem(expected)
+    if binding_problem:
+        return {"ok": False, "reason": binding_problem}
+    rebuilt_requirement = _requirement_for_rebuild(requirement, requirement["signerClass"])
+    try:
+        if offline:
+            recomputed = canonical_offline_intent_payload(
+                target=expected["target"],
+                action_type=expected["actionType"],
+                display=receipt.get("actionDescription"),
+                params=expected["params"],
+                requester=requester,
+                requirement=rebuilt_requirement,
+                nonce=nonce,
+                challenged_at=challenged_at,
+                expires_at=expires_at,
+                **_tenant_builder_kwargs(tenant_id),
+            )
+        else:
+            recomputed = canonical_intent_payload(
+                target=expected["target"],
+                action_type=expected["actionType"],
+                display=receipt.get("actionDescription"),
+                params=expected["params"],
+                requester=requester,
+                requirement=rebuilt_requirement,
+                nonce=nonce,
+                expires_at=expires_at,
+                agent_context=agent_context if agent_intent else None,
+                **_tenant_builder_kwargs(tenant_id),
+            )
+    except (NonCanonicalValue, RecursionError, TypeError, ValueError, AttributeError) as exc:
+        # Almost always expected['params'] holding a non-JSON value — say so, rather than reporting it
+        # as a params mismatch and sending the caller hunting for a tampering that isn't there.
+        return {"ok": False, "reason": f"expected['params'] is not canonicalizable: {exc}"}
     if recomputed != canonical_payload:
         return {"ok": False, "reason": "target/params/actionType do not match what was approved"}
 
     # Expiration (DIV §5.8/§6.2). Fail-closed by default; opt out only for audit re-verification.
     if not allow_expired:
-        expiry = _parse_rfc3339(expires_at)
-        if expiry is None:
+        expiry_ms = _rfc3339_ms(expires_at)
+        if expiry_ms is None:
             return {"ok": False, "reason": "expiresAt is not a valid RFC3339 timestamp"}
-        now = as_of or datetime.now(timezone.utc)
-        if now.timestamp() > expiry.timestamp() + clock_skew_seconds:
+        if now_ms > expiry_ms + skew_ms:
             return {"ok": False, "reason": "proof has expired (pass allow_expired=True for audit re-verification)"}
 
     # Optional: assert WHICH workload the approval was granted to.
-    requester_did = expected.get("requesterDid")
-    if requester_did is not None:
-        actual_did = (receipt.get("requester") or {}).get("did")
-        if actual_did != requester_did:
+    if "requesterDid" in expected and expected["requesterDid"] is not None:
+        if requester_fields.get("did") != expected["requesterDid"]:
             return {"ok": False, "reason": "approval was requested by a different principal"}
 
     sig_alg = receipt.get("sigAlg")
     if sig_alg == "AUTO_APPROVED" and offline:
-        # An offline approval with no human signature is a contradiction: the entire premise is that
-        # humans signed out of band, so allow_auto_approved must not rescue it.
+        # An offline approval with no human signature is a contradiction: allow_auto_approved must not
+        # rescue it.
         return {
             "ok": False,
             "autoApproved": True,
@@ -1228,92 +1575,41 @@ def verify_approval_receipt(
     if sig_alg == "AUTO_APPROVED":
         if allow_auto_approved:
             return {"ok": True, "autoApproved": True}
-        else:
-            return {
-                "ok": False,
-                "autoApproved": True,
-                "reason": "auto-approved by policy — no human signature to verify (pass allow_auto_approved=True to accept)"
-            }
-
-    witnesses = _witnesses_of(receipt)
-    if not witnesses:
-        return {"ok": False, "reason": "receipt missing signature material"}
-    if len(witnesses) > MAX_WITNESSES:
-        # Refuse before spending an ECDSA verification per entry. A genuine quorum is single digits.
         return {
             "ok": False,
-            "reason": f"receipt carries {len(witnesses)} witnesses, above the maximum of {MAX_WITNESSES}",
+            "autoApproved": True,
+            "reason": "auto-approved by policy — no human signature to verify (pass allow_auto_approved=True to accept)",
         }
-
-    # Count DISTINCT approvers whose signature verifies under a key we independently trust. Distinct
-    # is load-bearing: without it, N copies of one approver's signature would satisfy an N-of-M quorum.
-    if requirement["requiredApprovals"] > 1 and approvers.get("publicKeys"):
-        return {"ok": False, "reason": "multi-approver quorum requires a DID-mode trust anchor (DIV §5 step 3b)"}
-    if requirement.get("requesterCannotApprove") is True and approvers.get("publicKeys"):
-        return {"ok": False, "reason": "requesterCannotApprove requires a DID-mode trust anchor"}
-    verified_signers = set()
-    counted_keys: Dict[bytes, str] = {}
-    failures = []
-    for witness in witnesses:
-        candidates, reason = _candidate_keys(approvers, witness, delegated_to)
-        if reason is not None:
-            failures.append(reason)
-            continue
-        matched = None
-        matched_key = None
-        last_reason = "signature does not verify against any trusted approver key"
-        for key, identity in candidates:
-            ok, why = _verify_witness(
-                witness, key, canonical_payload,
-                expected_origin, expected_rp_id, require_user_verification, allow_cross_origin,
-            )
-            if ok:
-                matched = identity
-                matched_key = key
-                break
-            last_reason = why
-        if matched is None:
-            failures.append(last_reason)
-            continue
-        # A hardware-key policy is only partially checkable offline: a bare P-256 key carries no
-        # attestation at all, so it can never satisfy the requirement, while a WebAuthn assertion is
-        # accepted without proving the authenticator's model.
-        if requires_hardware_credential(requirement) and witness.get("sigAlg") != "WEBAUTHN":
-            failures.append(
-                f"signer {witness.get('signerDid')} used a bare key, but the signed policy requires "
-                "a hardware-backed WebAuthn credential"
-            )
-            continue
-        if requirement.get("requireHardwareKey") is True:
-            synced = _backup_flags_problem(witness)
-            if synced:
-                failures.append(synced)
-                continue
-        # Four-eyes, verified offline against the requester in the same signed payload.
-        if requirement.get("requesterCannotApprove") is True and witness.get("signerDid") == requester.get("did"):
-            failures.append(f"four-eyes: requester {witness.get('signerDid')} cannot approve their own action")
-            continue
-        shared = _shared_key_problem(counted_keys, matched_key, matched)
-        if shared:
-            failures.append(shared)
-            continue
-        verified_signers.add(matched)
-
-    # Under a delegation the quorum is the DELEGATED one. Already checked to equal the offline payload's
-    # signed requiredApprovals, so this is the same number by a different route — stated explicitly so
-    # the substitution is visible where it takes effect.
-    # Both numbers were refused above unless they are integers ≥ 1, so no floor is applied here.
-    required = int(delegated_quorum if delegated_quorum is not None else requirement["requiredApprovals"])
-    if len(verified_signers) < required:
-        shown = failures[:MAX_REPORTED_FAILURES]
-        if len(failures) > MAX_REPORTED_FAILURES:
-            shown = shown + [f"+{len(failures) - MAX_REPORTED_FAILURES} more"]
-        detail = f" ({'; '.join(shown)})" if shown else ""
+    bound = _witness_bound_problem(receipt, "receipt")
+    if bound:
+        return {"ok": False, "reason": bound}
+    key_only = _key_only_problem(requirement, approvers)
+    if key_only:
+        return {"ok": False, "reason": key_only}
+    # DIV §5 step 3e, list half: decided before counting, like the anchor-shape check above, so a
+    # caller missing its enrollment records is told so instead of reading a quorum shortfall.
+    enrolled_devices = None
+    if requirement.get("requireEnrolledDevice") is True:
+        fingerprints = _enrolled_device_fingerprints(expected)
+        if isinstance(fingerprints, str):
+            return {"ok": False, "reason": fingerprints}
+        enrolled_devices = fingerprints
+    signers, failures, refusal = _count_witnesses(
+        receipt, approvers, requirement, requester_fields,
+        (expected_origin, expected_rp_id, require_user_verification, allow_cross_origin),
+        "four-eyes: requester {did} cannot approve their own action", delegated_to, enrolled_devices,
+    )
+    if refusal:
+        return {"ok": False, "reason": refusal}
+    # Under a delegation the quorum is the DELEGATED one, already checked to equal the signed quorum.
+    required = delegated_quorum if delegated_quorum is not None else requirement["requiredApprovals"]
+    if len(signers) < required:
         return {
             "ok": False,
-            "reason": f"quorum not met: {len(verified_signers)} of {required} required approver signatures verified{detail}",
+            "reason": f"quorum not met: {len(signers)} of {_js_number_text(required)} required approver "
+                      f"signatures verified{_failure_detail(failures)}",
         }
-    return {"ok": True, "signers": sorted(verified_signers)}
+    return {"ok": True, "signers": sorted(signers)}
 
 
 @_never_raises
@@ -1343,13 +1639,10 @@ def verify_delegation(
     of the check is that the people entitled to approve this action are the ones who signed away that
     entitlement.
     """
-    canonical_payload = receipt.get("canonicalPayload", "")
-    try:
-        payload_data = json.loads(canonical_payload)
-    except Exception:
-        return {"ok": False, "reason": "malformed canonicalPayload"}
-    if not isinstance(payload_data, dict):
-        return {"ok": False, "reason": "malformed canonicalPayload"}
+    canonical_payload = receipt.get("canonicalPayload") if isinstance(receipt, dict) else None
+    receipt = receipt if isinstance(receipt, dict) else {}
+    expected = expected if isinstance(expected, dict) else {}
+    payload_data = _js_parse_object(canonical_payload)
     tenant_id, tenant_problem = _verify_tenant_binding(payload_data, expected, expected_tenant_id)
     if tenant_problem:
         return {"ok": False, "reason": tenant_problem}
@@ -1357,11 +1650,10 @@ def verify_delegation(
         return {"ok": False, "reason": "payload is not a div-delegation"}
 
     # DIV §4.4.6: a Delegation REQUIRES an identity-associating anchor and MUST be refused under a
-    # key-set anchor — at seal verification too, not only when delegatedTo is enforced at use time.
-    # The sealing quorum names PEOPLE; in publicKeys mode it would count credentials instead.
-    # Checked HERE, before any payload field, so this port refuses in the same ORDER as the TS
+    # key-set anchor — at seal verification too. Checked before any payload field, as in the
     # reference: a caller misconfiguring its anchor must hear about that, not about the artifact.
-    if isinstance(expected.get("approvers"), dict) and expected["approvers"].get("publicKeys"):
+    approvers = expected.get("approvers")
+    if isinstance(approvers, dict) and "publicKeys" in approvers and _js_truthy(approvers["publicKeys"]):
         return {
             "ok": False,
             "reason": "a delegation requires a DID-mode trust anchor ({'dids': [...], 'resolveKey': ...}); "
@@ -1369,12 +1661,14 @@ def verify_delegation(
         }
 
     delegated_to = payload_data.get("delegatedTo")
-    if not isinstance(delegated_to, list) or not delegated_to or not all(
-        isinstance(d, str) and d for d in delegated_to
-    ):
+    if not isinstance(delegated_to, list) or not all(isinstance(d, str) and d for d in delegated_to):
         return {"ok": False, "reason": "delegation is missing a valid delegatedTo set"}
     delegated_quorum = payload_data.get("delegatedQuorum")
-    if not isinstance(delegated_quorum, int) or isinstance(delegated_quorum, bool) or delegated_quorum < 1:
+    if (
+        not _is_json_number(delegated_quorum)
+        or (isinstance(delegated_quorum, float) and not (math.isfinite(delegated_quorum) and delegated_quorum.is_integer()))
+        or delegated_quorum < 1
+    ):
         return {"ok": False, "reason": "delegation is missing a valid delegatedQuorum"}
     # Deduplicate before the size check: a delegatedTo listing one operator three times would otherwise
     # appear to support a 3-of-3 quorum that one person could satisfy alone.
@@ -1383,7 +1677,7 @@ def verify_delegation(
         return {
             "ok": False,
             "reason": f"delegation names {len(distinct)} distinct operator(s) but delegates a quorum of "
-                      f"{delegated_quorum} — it can never be satisfied",
+                      f"{_js_number_text(delegated_quorum)} — it can never be satisfied",
         }
 
     sealed_at = payload_data.get("sealedAt")
@@ -1392,181 +1686,123 @@ def verify_delegation(
         return {"ok": False, "reason": "delegation is missing sealedAt"}
     if not isinstance(expires_at, str) or not expires_at:
         return {"ok": False, "reason": "delegation is missing expiresAt"}
-    sealed = _parse_rfc3339(sealed_at)
-    expiry = _parse_rfc3339(expires_at)
-    if sealed is None:
+    sealed_ms = _rfc3339_ms(sealed_at)
+    expiry_ms = _rfc3339_ms(expires_at)
+    if sealed_ms is None:
         return {"ok": False, "reason": "sealedAt is not a valid RFC3339 timestamp"}
-    if expiry is None:
+    if expiry_ms is None:
         return {"ok": False, "reason": "expiresAt is not a valid RFC3339 timestamp"}
-    window_hours = (expiry.timestamp() - sealed.timestamp()) / 3600.0
+    window_hours = (expiry_ms - sealed_ms) / 3_600_000
     if window_hours < 0:
         return {"ok": False, "reason": "delegation expires before it was sealed"}
     if window_hours > MAX_DELEGATION_WINDOW_HOURS:
         return {
             "ok": False,
-            "reason": f"delegation window is {window_hours:.1f} hours, over the "
+            "reason": f"delegation window is {_to_fixed1(window_hours)} hours, over the "
                       f"{MAX_DELEGATION_WINDOW_HOURS}-hour maximum",
         }
-    # Position, not just width (DIV §5a.6 step 1, mirroring §5a.3 rule 3). A forward-dated sealedAt
-    # slides the 72-hour window arbitrarily far out, and §5a.8 names that cap as Delegation's ONLY
-    # mitigation. Unconditional, like the offline mirror: allow_expired does not reach it.
-    now = as_of or datetime.now(timezone.utc)
-    if sealed.timestamp() > now.timestamp() + clock_skew_seconds:
+    # Position, not just width (DIV §5a.6 step 1). Unconditional: allow_expired does not reach it.
+    now_ms = _now_ms(as_of)
+    skew_ms = clock_skew_seconds * 1000
+    if sealed_ms > now_ms + skew_ms:
         return {"ok": False, "reason": "delegation is sealed in the future (DIV §5a.6)"}
 
+    nonce = payload_data.get("nonce", "")
     requester = receipt.get("requester")
-    if not requester:
+    if not _js_truthy(requester):
         return {"ok": False, "reason": "delegation missing requester"}
-    expected_requester_did = expected.get("requesterDid")
-    if expected_requester_did is not None and requester.get("did") != expected_requester_did:
+    requester_fields = requester if isinstance(requester, dict) else {}
+    if "requesterDid" in expected and expected["requesterDid"] is not None \
+            and requester_fields.get("did") != expected["requesterDid"]:
         return {"ok": False, "reason": "approval was requested by a different principal"}
     requirement = payload_data.get("requirement")
-    if not isinstance(requirement, dict) or not isinstance(requirement.get("requiredApprovals"), int):
+    if not isinstance(requirement, dict) or not _is_json_number(requirement.get("requiredApprovals")):
         return {"ok": False, "reason": "delegation payload is missing the signed approval requirement"}
-    quorum_problem = _quorum_problem(requirement)
-    if quorum_problem:
-        return {"ok": False, "reason": quorum_problem}
-    signer_class_problem = _signer_class_problem(requirement)
-    if signer_class_problem:
-        return {"ok": False, "reason": signer_class_problem}
-    floor_problem = _requirement_floor_problem(requirement, expected)
-    if floor_problem:
-        return {"ok": False, "reason": floor_problem}
-    approvers = expected.get("approvers")
-    if not isinstance(approvers, dict) or not (approvers.get("publicKeys") or approvers.get("dids")):
-        return {
-            "ok": False,
-            "reason": "expected['approvers'] is required — the delegating approvers MUST come from your "
-                      "own trust policy, never from the delegation (DIV Invariant 3)",
-        }
-    if not expected.get("target"):
+    problem = _signed_requirement_problem(requirement, requester_fields, expected, False)
+    if problem:
+        return {"ok": False, "reason": problem}
+    if not isinstance(expected.get("target"), str) or not expected["target"]:
         return {
             "ok": False,
             "reason": "expected['target'] is required — it must be YOUR target identifier, asserted "
                       "independently of the delegation (DIV Target Isolation)",
         }
-    binding_problem = _binding_fields_problem(expected, "delegation")
+    if not _js_truthy(approvers):
+        return {
+            "ok": False,
+            "reason": "expected['approvers'] is required — the delegating approvers MUST come from your "
+                      "own trust policy, never from the delegation (DIV Invariant 3)",
+        }
+
+    binding_problem = _binding_fields_problem(expected)
     if binding_problem:
         return {"ok": False, "reason": binding_problem}
-
-    nonce = payload_data.get("nonce", "")
-    recomputed = canonical_delegation_payload(
-        target=expected.get("target", ""),
-        action_type=expected.get("actionType", ""),
-        display=receipt.get("actionDescription", ""),
-        params=expected.get("params", {}),
-        requester=requester,
-        requirement=requirement,
-        delegated_to=delegated_to,
-        delegated_quorum=delegated_quorum,
-        nonce=nonce,
-        sealed_at=sealed_at,
-        expires_at=expires_at,
-        **_tenant_builder_kwargs(tenant_id),
-    )
+    try:
+        recomputed = canonical_delegation_payload(
+            target=expected["target"],
+            action_type=expected["actionType"],
+            display=receipt.get("actionDescription"),
+            params=expected["params"],
+            requester=requester,
+            requirement=_requirement_for_rebuild(requirement, requirement["signerClass"]),
+            delegated_to=delegated_to,
+            delegated_quorum=delegated_quorum,
+            nonce=nonce,
+            sealed_at=sealed_at,
+            expires_at=expires_at,
+            **_tenant_builder_kwargs(tenant_id),
+        )
+    except (NonCanonicalValue, RecursionError, TypeError, ValueError, AttributeError) as exc:
+        return {"ok": False, "reason": f"expected['params'] is not canonicalizable: {exc}"}
     if recomputed != canonical_payload:
         return {"ok": False, "reason": "target/params/actionType do not match what was delegated"}
 
-    if not allow_expired:
-        if now.timestamp() > expiry.timestamp() + clock_skew_seconds:
-            return {"ok": False, "reason": "delegation has expired (pass allow_expired=True for audit re-verification)"}
+    if not allow_expired and now_ms > expiry_ms + skew_ms:
+        return {"ok": False, "reason": "delegation has expired (pass allow_expired=True for audit re-verification)"}
 
     if receipt.get("sigAlg") == "AUTO_APPROVED":
         return {
             "ok": False,
-            "reason": "a delegation cannot be auto-approved — delegating approval authority requires "
-                      "human signatures",
+            "reason": "a delegation cannot be auto-approved — delegating approval authority requires human signatures",
         }
-
-    witnesses = _witnesses_of(receipt)
-    if not witnesses:
-        return {"ok": False, "reason": "delegation missing signature material"}
-    if len(witnesses) > MAX_WITNESSES:
-        # Refuse before spending an ECDSA verification per entry. A genuine quorum is single digits.
+    bound = _witness_bound_problem(receipt, "delegation")
+    if bound:
+        return {"ok": False, "reason": bound}
+    key_only = _key_only_problem(requirement, approvers)
+    if key_only:
+        return {"ok": False, "reason": key_only}
+    signers, failures, refusal = _count_witnesses(
+        receipt, approvers, requirement, requester_fields,
+        (expected_origin, expected_rp_id, require_user_verification, allow_cross_origin),
+        "four-eyes: requester {did} cannot delegate to themselves",
+    )
+    if refusal:
+        return {"ok": False, "reason": refusal}
+    required = requirement["requiredApprovals"]
+    if len(signers) < required:
         return {
             "ok": False,
-            "reason": f"delegation carries {len(witnesses)} witnesses, above the maximum of {MAX_WITNESSES}",
-        }
-
-    if requirement["requiredApprovals"] > 1 and approvers.get("publicKeys"):
-        return {"ok": False, "reason": "multi-approver quorum requires a DID-mode trust anchor (DIV §5 step 3b)"}
-    if requirement.get("requesterCannotApprove") is True and approvers.get("publicKeys"):
-        return {"ok": False, "reason": "requesterCannotApprove requires a DID-mode trust anchor"}
-    verified_signers = set()
-    counted_keys: Dict[bytes, str] = {}
-    failures = []
-    for witness in witnesses:
-        candidates, reason = _candidate_keys(approvers, witness)
-        if reason is not None:
-            failures.append(reason)
-            continue
-        matched = None
-        matched_key = None
-        last_reason = "signature does not verify against any trusted approver key"
-        for key, identity in candidates:
-            ok, why = _verify_witness(
-                witness, key, canonical_payload,
-                expected_origin, expected_rp_id, require_user_verification, allow_cross_origin,
-            )
-            if ok:
-                matched = identity
-                matched_key = key
-                break
-            last_reason = why
-        if matched is None:
-            failures.append(last_reason)
-            continue
-        if requires_hardware_credential(requirement) and witness.get("sigAlg") != "WEBAUTHN":
-            failures.append(
-                f"signer {witness.get('signerDid')} used a bare key, but the signed policy requires "
-                "a hardware-backed WebAuthn credential"
-            )
-            continue
-        if requirement.get("requireHardwareKey") is True:
-            synced = _backup_flags_problem(witness)
-            if synced:
-                failures.append(synced)
-                continue
-        if requirement.get("requesterCannotApprove") is True and witness.get("signerDid") == requester.get("did"):
-            failures.append(f"four-eyes: requester {witness.get('signerDid')} cannot delegate to themselves")
-            continue
-        shared = _shared_key_problem(counted_keys, matched_key, matched)
-        if shared:
-            failures.append(shared)
-            continue
-        verified_signers.add(matched)
-
-    required = int(requirement["requiredApprovals"])
-    if len(verified_signers) < required:
-        shown = failures[:MAX_REPORTED_FAILURES]
-        if len(failures) > MAX_REPORTED_FAILURES:
-            shown = shown + [f"+{len(failures) - MAX_REPORTED_FAILURES} more"]
-        detail = f" ({'; '.join(shown)})" if shown else ""
-        return {
-            "ok": False,
-            "reason": f"delegation quorum not met: {len(verified_signers)} of {required} required "
-                      f"approver signatures verified{detail}",
+            "reason": f"delegation quorum not met: {len(signers)} of {_js_number_text(required)} required "
+                      f"approver signatures verified{_failure_detail(failures)}",
         }
 
     verified_delegation = {
-            # The DEDUPLICATED set: this is what gets enforced against witness DIDs later, and a
-            # duplicate entry must not create the illusion of a larger eligible pool.
-            "delegatedTo": distinct,
-            "delegatedQuorum": delegated_quorum,
-            "target": expected.get("target", ""),
-            "actionType": expected.get("actionType", ""),
-            "params": expected.get("params", {}),
-            "nonce": nonce,
-            "signers": sorted(verified_signers),
-            "expiresAt": expires_at,
-            "requesterDid": requester.get("did"),
-        }
+        # The DEDUPLICATED set: this is what gets enforced against witness DIDs later, and a duplicate
+        # entry must not create the illusion of a larger eligible pool.
+        "delegatedTo": distinct,
+        "delegatedQuorum": delegated_quorum,
+        "target": expected["target"],
+        "actionType": expected["actionType"],
+        "params": expected["params"],
+        "nonce": nonce,
+        "signers": _sorted_js(signers),
+        "expiresAt": expires_at,
+        "requesterDid": requester_fields.get("did"),
+    }
     if tenant_id is not None:
         verified_delegation["tenantId"] = tenant_id
-    return {
-        "ok": True,
-        "delegation": verified_delegation,
-    }
+    return {"ok": True, "delegation": verified_delegation}
+
 
 def _witnesses_of(receipt: Dict[str, Any]) -> list:
     """Normalize a receipt to a witness list: ``signatures`` if present, else the single-sig fields."""
@@ -1591,25 +1827,26 @@ def self_certifying_did(public_key_b64: str) -> str:
 
 def _candidate_keys(approvers: Dict[str, Any], witness: Dict[str, Any], restrict_to=None):
     """
-    The keys we will accept this witness under, drawn ENTIRELY from the caller's trust anchor.
+    The keys we will accept this witness under, drawn ENTIRELY from the caller's trust anchor (the
+    reference's ``candidateKeys``, same order and reasons).
 
     Keys come from the caller's allowlist/resolver, or are authenticated by hashing the witness's
-    carried key against a caller-pinned self-certifying DID. Returns
-    ``(candidates, None)`` or ``(None, reason)``; each candidate is ``(key, identity)`` so quorum
-    counts distinct APPROVERS. In publicKeys mode the identity is the key itself, because the
-    receipt's ``signerDid`` is an unverified string there and counting it would let one approver
-    claim to be three.
+    carried key against a caller-pinned self-certifying DID. Returns ``(candidates, None)`` or
+    ``(None, reason)``; each candidate is ``(key, identity)`` so quorum counts distinct APPROVERS. In
+    publicKeys mode the identity is the key itself, because the receipt's ``signerDid`` is an
+    unverified string there and counting it would let one approver claim to be three.
 
-    ``resolveKey`` may return a LIST of keys for one DID. An approver commonly holds a software key plus
-    one or more registered authenticators, and any of them is legitimately theirs; returning them all
-    keeps the identity intact instead of forcing callers into publicKeys mode and losing the DID
-    binding. Every key returned for a DID counts as that ONE approver.
-
-    ``restrict_to`` narrows eligibility to the identities a delegation names (DIV §5a.6 step 3),
-    applied ON TOP of the trust anchor rather than instead of it.
+    ``resolveKey`` may return a LIST of keys for one DID; every key returned for a DID counts as that
+    ONE approver. ``restrict_to`` narrows eligibility to the identities a delegation names (DIV §5a.6
+    step 3), applied ON TOP of the trust anchor rather than instead of it.
     """
-    public_keys = approvers.get("publicKeys")
-    if public_keys is not None:
+    shape = "trust anchor must be {'publicKeys': [...]} or {'dids': [...], 'resolveKey': ...}"
+    if not isinstance(approvers, dict):
+        return None, shape
+    if "publicKeys" in approvers and approvers["publicKeys"] is not None:
+        public_keys = approvers["publicKeys"]
+        if not isinstance(public_keys, list) or any(not isinstance(k, str) for k in public_keys):
+            return None, "trust anchor publicKeys must be an array of base64 key strings"
         # A delegation names identities, and in publicKeys mode signerDid is an unverified string —
         # enforcing delegatedTo against it would be security theatre. Refuse rather than pretend.
         if restrict_to is not None:
@@ -1621,36 +1858,41 @@ def _candidate_keys(approvers: Dict[str, Any], witness: Dict[str, Any], restrict
         if not public_keys:
             return None, "trusted approver allowlist is empty"
         return [(k, k) for k in public_keys], None
-    dids = approvers.get("dids") or []
+    dids = approvers.get("dids")
+    if not isinstance(dids, list):
+        return None, shape
     resolve = approvers.get("resolveKey") or approvers.get("resolve_key")
     signer_did = witness.get("signerDid")
     if not signer_did or signer_did not in dids:
         return None, f"signer {signer_did or '(unknown)'} is not an authorized approver"
     if restrict_to is not None and signer_did not in restrict_to:
         return None, f"signer {signer_did} is not named in the delegation"
+    # PRECEDENCE: the anchor's own key mapping always wins, self-certifying DID or not.
     resolved = resolve(signer_did) if callable(resolve) else None
-    keys = resolved if isinstance(resolved, (list, tuple)) else [resolved]
-    # All keys for one DID share that DID as their identity, so quorum still counts one approver.
+    keys = list(resolved) if isinstance(resolved, (list, tuple)) else ([resolved] if resolved else [])
     candidates = [(k, signer_did) for k in keys if k]
     if candidates:
         return candidates, None
-    # A caller-pinned key-derived DID independently authenticates the carried key. Never infer
-    # trust from an arbitrary receipt DID, and never override a nonempty caller key mapping.
-    if signer_did.startswith("did:intyga:key:"):
+    # A caller-pinned key-derived DID independently authenticates the carried key.
+    if isinstance(signer_did, str) and signer_did.startswith("did:intyga:key:"):
         carried = witness.get("signerPublicKey")
-        if not carried or self_certifying_did(carried) != signer_did:
-            return None, "witness public key does not hash to the pinned self-certifying DID"
+        if not carried:
+            return None, f"witness carries no public key to validate against self-certifying {signer_did}"
+        if self_certifying_did(carried) != signer_did:
+            return None, (
+                "witness public key does not hash to the pinned self-certifying DID (did:intyga:key), "
+                "and the trust anchor names no keys for it"
+            )
         return [(carried, signer_did)], None
+    if not callable(resolve):
+        return None, (
+            f"{signer_did} is not self-certifying (did:intyga:key:…) and the trust anchor provides no resolveKey"
+        )
     return None, f"no trusted key could be resolved for {signer_did}"
 
-def _shared_key_problem(counted: Dict[bytes, str], key: str, identity: str) -> Optional[str]:
-    """One key, one person (DIV §4.4.6).
 
-    An identity-associating anchor that maps the SAME key to two DIDs would otherwise let that key's
-    holder count as two approvers, since quorum counts distinct identities. A key already counted for
-    one identity cannot count for another. P-256 keys compare by public point, so COSE and SPKI
-    encodings of one credential match. Other encodings compare by decoded bytes.
-    """
+def _key_fingerprint(key: str) -> bytes:
+    """Normalize SPKI and COSE encodings of one P-256 public point."""
     try:
         decoded = base64_decode_flexible(key)
         fingerprint = decoded
@@ -1662,11 +1904,68 @@ def _shared_key_problem(counted: Dict[bytes, str], key: str, identity: str) -> O
         else:
             x_bytes, y_bytes = parse_cose_public_key(decoded)
             fingerprint = b"p256:" + x_bytes + y_bytes
+        return fingerprint
     except Exception:
         try:
-            fingerprint = base64_decode_flexible(key)
+            return base64_decode_flexible(key)
         except Exception:
-            fingerprint = key.encode("utf-8", "surrogatepass")
+            return key.encode("utf-8", "surrogatepass")
+
+
+KEY_ONLY_FOUR_EYES_REASON = (
+    "requesterCannotApprove requires a DID-mode trust anchor; key-only mode cannot authenticate "
+    "requester identity"
+)
+
+
+def _excluded_identity_dids(requirement: Dict[str, Any], requester: Dict[str, Any]) -> List[str]:
+    """The identities a signed requirement excludes, in the reference's order: the signed
+    ``excludedSignerDids`` as signed, then (under ``requesterCannotApprove``) the requester and its
+    credential issuer. Duplicates keep their first position (a JavaScript ``Set``)."""
+    dids = list(requirement.get("excludedSignerDids") or [])
+    if requirement.get("requesterCannotApprove"):
+        dids.append(requester.get("did"))
+        if requester.get("credentialIssuerDid"):
+            dids.append(requester.get("credentialIssuerDid"))
+    return list(dict.fromkeys(dids))
+
+
+def _seed_excluded_signing_keys(counted: Dict[bytes, str], approvers: Dict[str, Any], excluded_dids) -> Optional[str]:
+    """Count each excluded identity's resolved keys as already used by it (DIV §4.4.6), so an eligible
+    alias signing under one of them is refused by the one-key-one-person check with the shared-key
+    reason. Eligibility stays ``dids``; resolution covers excluded identities too.
+
+    A resolver that RAISES for an excluded identity refuses the verification — a lookup outage must
+    not drop that identity's keys. One that returns None or no keys contributes none. When two
+    excluded identities share a key, the later one labels it, as in the reference.
+    """
+    resolve = approvers.get("resolveKey") or approvers.get("resolve_key")
+    if "dids" not in approvers or not callable(resolve):
+        return None
+    for did in excluded_dids:
+        try:
+            resolved = resolve(did)
+        except Exception:  # noqa: BLE001 - surfaced as a refusal, never propagated
+            return (
+                f"could not resolve keys for excluded identity {did}; refusing rather than ignoring its "
+                "keys (DIV §4.4.6)"
+            )
+        keys = [resolved] if isinstance(resolved, str) else list(resolved) if isinstance(resolved, (list, tuple)) else []
+        for key in keys:
+            if isinstance(key, str):
+                counted[_key_fingerprint(key)] = f"excluded identity {did}"
+    return None
+
+
+def _shared_key_problem(counted: Dict[bytes, str], key: str, identity: str) -> Optional[str]:
+    """One key, one person (DIV §4.4.6).
+
+    An identity-associating anchor that maps the SAME key to two DIDs would otherwise let that key's
+    holder count as two approvers, since quorum counts distinct identities. A key already counted for
+    one identity cannot count for another. P-256 keys compare by public point, so COSE and SPKI
+    encodings of one credential match. Other encodings compare by decoded bytes.
+    """
+    fingerprint = _key_fingerprint(key)
     owner = counted.get(fingerprint)
     if owner is not None and owner != identity:
         return (
@@ -1686,16 +1985,15 @@ def _verify_witness(
     require_user_verification: bool,
     allow_cross_origin: bool,
 ):
-    """Verify one witness signature using an already-TRUSTED key. Returns ``(ok, reason)``."""
-    signature = witness.get("signature")
-    if not signature:
-        return False, "witness missing signature"
-
+    """Verify one witness signature using an already-TRUSTED key. Returns ``(ok, reason)``; the
+    reference's ``verifyWitness`` + ``verifyWebAuthnAssertion``, same checks in the same order."""
+    sig_alg = witness.get("sigAlg")
     # DIV §4.4.2: unknown/absent labels fall back to ES256, except AUTO_APPROVED.
-    if witness.get("sigAlg") == "AUTO_APPROVED" or (witness.get("sigAlg") is not None and not isinstance(witness["sigAlg"], str)):
+    if sig_alg == "AUTO_APPROVED" or (sig_alg is not None and not isinstance(sig_alg, str)):
         return False, "unsupported witness signature algorithm"
-    if witness.get("sigAlg") != "WEBAUTHN":
-        if not verify_ecdsa_p256(trusted_key, canonical_payload, signature):
+    signature = witness.get("signature")
+    if sig_alg != "WEBAUTHN":
+        if not isinstance(signature, str) or not verify_ecdsa_p256(trusted_key, canonical_payload, signature):
             return False, "signature does not verify against the trusted signer key"
         return True, None
 
@@ -1709,33 +2007,79 @@ def _verify_witness(
             "WebAuthn receipts require expected_origin and expected_rp_id — without them "
             "an assertion from any relying party would verify"
         )
+    return _verify_webauthn_assertion(
+        authenticator_data, client_data_json, signature,
+        # The COSE key is parsed from the TRUSTED key, not the receipt's copy.
+        lambda: _cose_public_key(base64_decode_flexible(trusted_key)),
+        canonical_payload, [expected_origin], expected_rp_id,
+        require_user_verification, allow_cross_origin,
+    )
+
+
+def _cose_public_key(cose: bytes) -> ec.EllipticCurvePublicKey:
+    """A P-256 COSE_Key as a public key object. Raises on anything else (see parse_cose_public_key)."""
+    x_bytes, y_bytes = parse_cose_public_key(cose)
+    return ec.EllipticCurvePublicNumbers(
+        int.from_bytes(x_bytes, "big"), int.from_bytes(y_bytes, "big"), ec.SECP256R1()
+    ).public_key()
+
+
+def _webauthn_public_key(der: bytes) -> ec.EllipticCurvePublicKey:
+    """A caller-supplied P-256 credential key: DER SPKI (a SEQUENCE, 0x30) or a COSE_Key (a CBOR map)."""
+    if der[:1] != b"\x30":
+        return _cose_public_key(der)
+    key = serialization.load_der_public_key(der)
+    if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError("public key is not a P-256 key")
+    return key
+
+
+def _verify_webauthn_assertion(
+    authenticator_data: str,
+    client_data_json: str,
+    signature: Any,
+    key_of,
+    signed_payload: str,
+    expected_origins: List[str],
+    expected_rp_id: str,
+    require_user_verification: bool,
+    allow_cross_origin: bool,
+):
+    """The DIV §4.4.5 checks on one assertion — ceremony type, origin, cross-origin flag, challenge
+    binding, RP ID hash, UP/UV flags and the DER signature over authenticatorData ‖
+    SHA-256(clientDataJSON). Shared by every receipt verifier (through ``_verify_witness``) and by
+    :func:`verify_webauthn_witness`, so there is one implementation. ``key_of`` is resolved only after
+    the cheaper checks, as in the reference. Returns ``(ok, reason)``; never raises."""
     try:
         client_data_buf = base64_decode_flexible(client_data_json)
-        client_data = json.loads(client_data_buf.decode("utf-8"))
+        client_data = json.loads(client_data_buf.decode("utf-8", "replace"))
+        if not isinstance(client_data, dict):
+            client_data = {}
 
-        # An assertion, not a registration: webauthn.create signs a different ceremony over the
-        # same challenge bytes and must never be accepted as approval.
+        # An assertion, not a registration.
         if client_data.get("type") != "webauthn.get":
             return False, "clientDataJSON is not a webauthn.get assertion"
-        if client_data.get("origin") != expected_origin:
+        if not isinstance(client_data.get("origin"), str) or client_data["origin"] not in expected_origins:
             return False, "assertion origin does not match expected_origin"
-        # origin and rpIdHash both match for an embedded RP frame, so crossOrigin is the only signal
-        # separating "approved on our page" from "approved inside someone else's page"
-        # (W3C WebAuthn L3 §7.2 step 9).
+        # crossOrigin is the only signal separating "approved on our page" from "approved inside
+        # someone else's page" (W3C WebAuthn L3 §7.2 step 9).
         if client_data.get("crossOrigin") is True and not allow_cross_origin:
             return False, "assertion was produced in a cross-origin frame (crossOrigin=true)"
-        # A topOrigin that differs from origin is the same embedding reported another way, refused
-        # exactly like crossOrigin=true (DIV §4.4.5 rule 5) — the gateway refuses it at ingest.
+        # A topOrigin that differs from origin is the same embedding reported another way (DIV §4.4.5
+        # rule 5).
         if "topOrigin" in client_data and client_data["topOrigin"] != client_data.get("origin") and not allow_cross_origin:
             return False, "assertion was produced in a frame embedded by another origin (topOrigin differs from origin)"
 
-        expected_challenge = base64url_encode(canonical_payload.encode("utf-8"))
-        client_challenge_clean = client_data.get("challenge", "").replace("=", "")
+        expected_challenge = base64url_encode(signed_payload.encode("utf-8"))
+        challenge = client_data.get("challenge")
+        if not isinstance(challenge, str):
+            raise TypeError("Cannot read properties of undefined (reading 'replace')")
+        client_challenge_clean = challenge.replace("+", "-").replace("/", "_").replace("=", "")
         if client_challenge_clean != expected_challenge:
             return False, "clientDataJSON challenge does not match canonical payload"
 
-        # authenticatorData is signed but was previously never INSPECTED: it carries the RP ID the
-        # credential answered for and whether the user was actually present/verified.
+        # authenticatorData carries the RP ID the credential answered for and whether the user was
+        # actually present/verified.
         auth_data_buf = base64_decode_flexible(authenticator_data)
         if len(auth_data_buf) < 37:
             return False, "authenticatorData is too short"
@@ -1748,81 +2092,79 @@ def _verify_witness(
         if require_user_verification and not flags & AUTH_DATA_FLAG_UV:
             return False, "authenticatorData user-verified flag is not set"
 
-        # The COSE key is parsed from the TRUSTED key, not the receipt's copy.
-        cose_buf = base64_decode_flexible(trusted_key)
-        x_bytes, y_bytes = parse_cose_public_key(cose_buf)
-        x_int = int.from_bytes(x_bytes, byteorder="big")
-        y_int = int.from_bytes(y_bytes, byteorder="big")
-
-        public_numbers = ec.EllipticCurvePublicNumbers(x_int, y_int, ec.SECP256R1())
-        key_object = public_numbers.public_key()
-
-        client_data_hash = hashlib.sha256(client_data_buf).digest()
-        signature_verify_data = auth_data_buf + client_data_hash
-
-        key_object.verify(
-            base64_decode_flexible(signature),
-            signature_verify_data,
-            ec.ECDSA(hashes.SHA256())
-        )
+        key_object = key_of()
+        signature_verify_data = auth_data_buf + hashlib.sha256(client_data_buf).digest()
+        try:
+            # DER only: the WebAuthn assertion signature is ASN.1, never raw r‖s.
+            key_object.verify(
+                base64_decode_flexible(signature if isinstance(signature, str) else ""),
+                signature_verify_data,
+                ec.ECDSA(hashes.SHA256()),
+            )
+        except InvalidSignature:
+            return False, "WebAuthn signature does not verify against the trusted signer key"
         return True, None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - the reference reports the decoder's message
         return False, f"WebAuthn verification failed: {str(e)}"
 
-def _parity_signers(receipt, approvers, requirement, requester, *, platform=False,
-                    expected_origin=None, expected_rp_id=None,
-                    require_user_verification=True, allow_cross_origin=False):
-    """Check new receipt families using the same trust and signature primitives as approvals."""
-    witnesses = _witnesses_of(receipt)
-    if not witnesses or len(witnesses) > MAX_WITNESSES:
-        return set(), ["missing signature material or witness limit exceeded"]
-    if not platform and requirement["requiredApprovals"] > 1 and approvers.get("publicKeys"):
-        return set(), ["multi-approver quorum requires a DID-mode trust anchor (DIV §5 step 3b)"]
-    if requirement.get("requesterCannotApprove") is True and approvers.get("publicKeys"):
-        return set(), ["requesterCannotApprove requires a DID-mode trust anchor"]
-    signers, failures = set(), []
-    counted_keys: Dict[bytes, str] = {}
-    for witness in witnesses:
-        if not isinstance(witness, dict):
-            failures.append("malformed witness")
-            continue
-        if platform and witness.get("sigAlg") != "WEBAUTHN":
-            failures.append("platform receipts are WebAuthn-only")
-            continue
-        candidates, reason = _candidate_keys(approvers, witness)
-        if reason:
-            failures.append(reason)
-            continue
-        matched = None
-        matched_key = None
-        reason = "signature does not verify against any trusted key"
-        for key, identity in candidates:
-            valid, reason = _verify_witness(witness, key, receipt["canonicalPayload"],
-                expected_origin, expected_rp_id, require_user_verification, allow_cross_origin)
-            if valid:
-                matched = identity
-                matched_key = key
-                break
-        if matched is None:
-            failures.append(reason)
-            continue
-        if requires_hardware_credential(requirement) and witness.get("sigAlg") != "WEBAUTHN":
-            failures.append("signed policy requires a hardware-backed WebAuthn credential")
-            continue
-        if requirement.get("requireHardwareKey") is True:
-            synced = _backup_flags_problem(witness)
-            if synced:
-                failures.append(synced)
-                continue
-        if requirement.get("requesterCannotApprove") is True and witness.get("signerDid") == requester.get("did"):
-            failures.append("four-eyes: requester cannot seal their own request")
-            continue
-        shared = _shared_key_problem(counted_keys, matched_key, matched)
-        if shared:
-            failures.append(shared)
-            continue
-        signers.add(matched)
-    return signers, failures[:MAX_REPORTED_FAILURES]
+
+_WITNESS_FIELDS = ("signedPayload", "publicKey", "authenticatorData", "clientDataJSON", "signature")
+
+
+def verify_webauthn_witness(witness: Dict[str, Any], expectation: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify ONE WebAuthn assertion on its own — the DIV §4.4.5 checks every receipt verifier here
+    applies to each ``WEBAUTHN`` witness, without a receipt around it (one approver of a quorum, a
+    console step-up, a row read back out of an audit ledger). Same implementation, not a copy.
+
+    ``witness`` is ``{"signedPayload", "publicKey", "authenticatorData", "clientDataJSON",
+    "signature"}`` (strings; ``publicKey`` base64 DER SPKI or COSE_Key from YOUR record of the
+    credential, never from what is being verified; ``signature`` the DER assertion signature).
+    ``expectation`` is ``{"expected_origin": str | [str, ...], "expected_rp_id": str,
+    "require_user_verification": bool = True, "allow_cross_origin": bool = False}``.
+
+    It answers only "did the holder of THIS key sign THIS payload, at THIS relying party, with the
+    user present". It knows nothing of quorum, windows, payload type or who the key belongs to: to
+    verify an approval use :func:`verify_approval_receipt` (or the delegation, agent-authority and
+    platform verifiers). Returns ``{"ok": True}`` or ``{"ok": False, "reason": ...}``; never raises.
+    """
+    try:
+        expectation = expectation if isinstance(expectation, dict) else {}
+        origin = expectation.get("expected_origin")
+        origins = [origin] if isinstance(origin, str) else origin if isinstance(origin, (list, tuple)) else []
+        rp_id = expectation.get("expected_rp_id")
+        # Fail closed, as the receipt path does: with nothing pinned, an assertion from any RP would verify.
+        if (
+            not origins
+            or not all(isinstance(o, str) and o for o in origins)
+            or not isinstance(rp_id, str)
+            or not rp_id
+        ):
+            return {
+                "ok": False,
+                "reason": "a WebAuthn witness requires expected_origin and expected_rp_id — without them "
+                          "an assertion from any relying party would verify",
+            }
+        witness = witness if isinstance(witness, dict) else {}
+        for field in _WITNESS_FIELDS:
+            if not isinstance(witness.get(field), str) or not witness[field]:
+                return {"ok": False, "reason": f"WebAuthn witness missing {field}"}
+        ok, reason = _verify_webauthn_assertion(
+            witness["authenticatorData"], witness["clientDataJSON"], witness["signature"],
+            lambda: _webauthn_public_key(base64_decode_flexible(witness["publicKey"])),
+            witness["signedPayload"], list(origins), rp_id,
+            expectation.get("require_user_verification") is not False,
+            expectation.get("allow_cross_origin") is True,
+        )
+        return {"ok": True} if ok else {"ok": False, "reason": reason}
+    except Exception as exc:  # noqa: BLE001 - a verifier never raises on hostile input
+        return {"ok": False, "reason": f"WebAuthn verification failed: {exc}"}
+
+
+def _failure_detail(failures: List[str]) -> str:
+    """`` (first reasons; +K more)`` — the reference folds at most MAX_REPORTED_FAILURES reasons."""
+    shown = failures[:MAX_REPORTED_FAILURES]
+    elided = len(failures) - len(shown)
+    return f" ({'; '.join(shown)}{f'; +{elided} more' if elided > 0 else ''})" if shown else ""
 
 
 @_never_raises
@@ -1837,59 +2179,115 @@ def verify_platform_receipt(receipt: Dict[str, Any], expected: Dict[str, Any], *
     Does not redeem the nonce. Single use remains the executing application's responsibility.
     No auto-approval override exists for this receipt family.
     """
-    payload = json.loads(receipt.get("canonicalPayload", ""))
-    if not isinstance(payload, dict):
-        return {"ok": False, "reason": "unsupported DIV payload version"}
+    canonical_payload = receipt.get("canonicalPayload") if isinstance(receipt, dict) else None
+    receipt = receipt if isinstance(receipt, dict) else {}
+    expected = expected if isinstance(expected, dict) else {}
+    payload = _js_parse_object(canonical_payload)
     tenant_id, tenant_problem = _verify_tenant_binding(payload, expected, expected_tenant_id)
     if tenant_problem:
         return {"ok": False, "reason": tenant_problem}
-    if payload.get("type") != DIV_PLATFORM_INTENT_TYPE:
+    payload_type = payload.get("type")
+    if payload_type != DIV_PLATFORM_INTENT_TYPE:
+        if payload_type in (DIV_INTENT_TYPE, DIV_OFFLINE_INTENT_TYPE):
+            return {"ok": False, "reason": "this is an ordinary approval receipt — verify it with verify_approval_receipt"}
         return {"ok": False, "reason": "payload is not a div-platform-intent"}
-    nonce = expected.get("nonce")
-    if not isinstance(nonce, str) or not nonce or payload.get("nonce") != nonce:
-        return {"ok": False, "reason": "receipt is for a different challenge or nonce is missing"}
+    if not isinstance(expected.get("nonce"), str) or not expected["nonce"]:
+        return {"ok": False, "reason": EXPECTED_NONCE_REQUIRED_REASON}
+    if payload.get("nonce", "") != expected["nonce"]:
+        return {"ok": False, "reason": "receipt is for a different challenge"}
     approvers = expected.get("approvers")
-    if not isinstance(approvers, dict) or not (approvers.get("dids") or approvers.get("publicKeys")):
-        return {"ok": False, "reason": "expected.approvers is required"}
-    digest, rp_id = expected.get("payloadHash"), expected.get("rpId")
-    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-        return {"ok": False, "reason": "expected.payloadHash must be 64-character lowercase hex"}
+    if not _js_truthy(approvers):
+        return {
+            "ok": False,
+            "reason": "expected['approvers'] is required — the subject's key MUST come from your own trust "
+                      "policy, never from the receipt (DIV Invariant 3)",
+        }
+    digest = expected.get("payloadHash")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return {
+            "ok": False,
+            "reason": "expected['payloadHash'] must be the 64-character lowercase hex SHA-256 you recomputed yourself",
+        }
+    rp_id = expected.get("rpId")
     if not isinstance(rp_id, str) or not rp_id:
-        return {"ok": False, "reason": "expected.rpId is required"}
+        return {
+            "ok": False,
+            "reason": "expected['rpId'] is required — it must be YOUR registered RP ID, asserted independently "
+                      "of the receipt",
+        }
     if expected_rp_id is not None and expected_rp_id != rp_id:
-        return {"ok": False, "reason": "expected_rp_id conflicts with expected.rpId"}
+        return {"ok": False, "reason": "expected_rp_id conflicts with expected['rpId'] — pass the RP ID once"}
+    signed_at, expires_at = payload.get("signedAt"), payload.get("expiresAt")
+    if not isinstance(signed_at, str) or not signed_at:
+        return {"ok": False, "reason": "receipt missing signedAt"}
+    if not isinstance(expires_at, str) or not expires_at:
+        return {"ok": False, "reason": "receipt missing expiresAt"}
     subject = payload.get("subject")
     external_id = subject.get("externalId") if isinstance(subject, dict) else None
     if not isinstance(external_id, str) or not external_id:
         return {"ok": False, "reason": "receipt missing subject.externalId"}
     if "subjectExternalId" in expected and expected["subjectExternalId"] != external_id:
         return {"ok": False, "reason": "receipt was signed by a different subject"}
-    signed_at, expires_at = payload.get("signedAt"), payload.get("expiresAt")
-    signed, expiry = _parse_rfc3339(signed_at), _parse_rfc3339(expires_at)
-    if signed is None or expiry is None:
-        return {"ok": False, "reason": "signedAt/expiresAt is not a valid RFC3339 timestamp"}
-    recomputed = canonical_platform_intent_payload(
-        digest, rp_id, external_id, signed_at, expires_at, nonce, **_tenant_builder_kwargs(tenant_id)
-    )
-    if recomputed != receipt["canonicalPayload"]:
+    try:
+        recomputed = canonical_platform_intent_payload(
+            digest, rp_id, external_id, signed_at, expires_at, expected["nonce"],
+            **_tenant_builder_kwargs(tenant_id),
+        )
+    except (NonCanonicalValue, RecursionError, TypeError, ValueError) as exc:
+        return {"ok": False, "reason": f"platform payload is not canonicalizable: {exc}"}
+    if recomputed != canonical_payload:
         return {"ok": False, "reason": "payloadHash/rpId do not match what was signed"}
-    now = as_of or datetime.now(timezone.utc)
-    if expiry < signed:
+    signed_ms, expiry_ms = _rfc3339_ms(signed_at), _rfc3339_ms(expires_at)
+    if signed_ms is None:
+        return {"ok": False, "reason": "signedAt is not a valid RFC3339 timestamp"}
+    if expiry_ms is None:
+        return {"ok": False, "reason": "expiresAt is not a valid RFC3339 timestamp"}
+    if expiry_ms < signed_ms:
         return {"ok": False, "reason": "receipt expires before it was signed"}
-    if signed.timestamp() > now.timestamp() + clock_skew_seconds:
-        return {"ok": False, "reason": "receipt is signed in the future"}
-    if not allow_expired and now.timestamp() > expiry.timestamp() + clock_skew_seconds:
-        return {"ok": False, "reason": "proof has expired"}
+    now_ms, skew_ms = _now_ms(as_of), clock_skew_seconds * 1000
+    if signed_ms > now_ms + skew_ms:
+        return {"ok": False, "reason": "receipt is signed in the future (DIV §5c.3)"}
+    if not allow_expired and now_ms > expiry_ms + skew_ms:
+        return {"ok": False, "reason": "proof has expired (pass allow_expired=True for audit re-verification)"}
     if receipt.get("sigAlg") == "AUTO_APPROVED":
-        return {"ok": False, "reason": "a platform receipt cannot be auto-approved"}
+        return {"ok": False, "reason": "a platform receipt cannot be auto-approved — there is no signature to verify"}
+    bound = _witness_bound_problem(receipt, "receipt")
+    if bound:
+        return {"ok": False, "reason": bound}
     # User verification is UNCONDITIONAL on this plane (DIV §5c.3): the ordinary-receipt waiver
     # require_user_verification=False is accepted for signature compatibility but never honoured.
-    signers, failures = _parity_signers(receipt, approvers, {}, {}, platform=True,
-        expected_origin=expected_origin, expected_rp_id=rp_id,
-        require_user_verification=True, allow_cross_origin=allow_cross_origin)
+    signers: set = set()
+    counted: Dict[bytes, str] = {}
+    failures: List[str] = []
+    for witness in _witnesses_of(receipt):
+        witness = witness if isinstance(witness, dict) else {}
+        if witness.get("sigAlg") != "WEBAUTHN":
+            failures.append(f"signer {witness.get('signerDid')} used a bare key; platform receipts are WebAuthn-only")
+            continue
+        candidates, reason = _candidate_keys(approvers, witness)
+        if reason is not None:
+            failures.append(reason)
+            continue
+        matched = None
+        matched_key = None
+        last_reason = "signature does not verify against any trusted subject key"
+        for key, identity in candidates:
+            ok, why = _verify_witness(witness, key, canonical_payload, expected_origin, rp_id, True, allow_cross_origin)
+            if ok:
+                matched, matched_key = identity, key
+                break
+            last_reason = why
+        if matched is None:
+            failures.append(last_reason)
+            continue
+        shared = _shared_key_problem(counted, matched_key, matched)
+        if shared:
+            failures.append(shared)
+            continue
+        signers.add(matched)
     if not signers:
-        return {"ok": False, "reason": "no valid subject signature: " + "; ".join(failures)}
-    return {"ok": True, "signers": sorted(signers)}
+        return {"ok": False, "reason": f"no valid subject signature{_failure_detail(failures)}"}
+    return {"ok": True, "signers": _sorted_js(signers)}
 
 
 @_never_raises
@@ -1900,65 +2298,105 @@ def verify_agent_authority(receipt: Dict[str, Any], expected: Dict[str, Any], *,
     expected_tenant_id: str = None,
 ) -> Dict[str, Any]:
     """Verify §5b governance evidence. This never approves execution or proves non-revocation."""
-    payload = json.loads(receipt.get("canonicalPayload", ""))
-    if not isinstance(payload, dict):
-        return {"ok": False, "reason": "unsupported DIV payload version"}
+    canonical_payload = receipt.get("canonicalPayload") if isinstance(receipt, dict) else None
+    receipt = receipt if isinstance(receipt, dict) else {}
+    expected = expected if isinstance(expected, dict) else {}
+    payload = _js_parse_object(canonical_payload)
     tenant_id, tenant_problem = _verify_tenant_binding(payload, expected, expected_tenant_id)
     if tenant_problem:
         return {"ok": False, "reason": tenant_problem}
     if payload.get("type") != DIV_AGENT_AUTHORITY_TYPE:
         return {"ok": False, "reason": "payload is not a div-agent-authority"}
     patterns = payload.get("actionPatterns")
+    parent = payload.get("parentReceiptHash", _ABSENT_FIELD)
+    if parent is not None and (not isinstance(parent, str) or not _AGENT_DIGEST.fullmatch(parent)):
+        return {"ok": False, "reason": "authority is missing a valid parent receipt commitment"}
     if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
         return {"ok": False, "reason": "authority is missing a valid actionPatterns set"}
-    if "parentReceiptHash" not in payload:
-        return {"ok": False, "reason": "authority is missing parentReceiptHash"}
-    parent = payload["parentReceiptHash"]
-    if parent is not None and (not isinstance(parent, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", parent)):
-        return {"ok": False, "reason": "authority has invalid parentReceiptHash"}
-    target, agent_did = expected.get("target"), expected.get("agentDid")
-    if not isinstance(target, str) or not target or not isinstance(agent_did, str) or not agent_did:
-        return {"ok": False, "reason": "expected.target and expected.agentDid are required"}
-    approvers = expected.get("approvers")
-    if not isinstance(approvers, dict) or not (approvers.get("dids") or approvers.get("publicKeys")):
-        return {"ok": False, "reason": "expected.approvers is required"}
-    requester, requirement = receipt.get("requester"), payload.get("requirement")
-    if not isinstance(requester, dict) or not isinstance(requirement, dict):
-        return {"ok": False, "reason": "authority missing requester or signed approval requirement"}
-    problem = (
-        _quorum_problem(requirement) or _signer_class_problem(requirement)
-        or _requirement_floor_problem(requirement, expected)
-    )
+    sealed_at, expires_at = payload.get("sealedAt"), payload.get("expiresAt")
+    if not isinstance(sealed_at, str) or not sealed_at:
+        return {"ok": False, "reason": "authority is missing sealedAt"}
+    if not isinstance(expires_at, str) or not expires_at:
+        return {"ok": False, "reason": "authority is missing expiresAt"}
+    sealed_ms, expiry_ms = _rfc3339_ms(sealed_at), _rfc3339_ms(expires_at)
+    if sealed_ms is None:
+        return {"ok": False, "reason": "sealedAt is not a valid RFC3339 timestamp"}
+    if expiry_ms is None:
+        return {"ok": False, "reason": "expiresAt is not a valid RFC3339 timestamp"}
+    if expiry_ms < sealed_ms:
+        return {"ok": False, "reason": "authority expires before it was sealed"}
+    now_ms, skew_ms = _now_ms(as_of), clock_skew_seconds * 1000
+    if sealed_ms > now_ms + skew_ms:
+        return {"ok": False, "reason": "authority is sealed in the future (DIV §5b.2)"}
+    nonce = payload.get("nonce", "")
+    requester = receipt.get("requester")
+    if not _js_truthy(requester):
+        return {"ok": False, "reason": "authority missing requester"}
+    requester_fields = requester if isinstance(requester, dict) else {}
+    requirement = payload.get("requirement")
+    if not isinstance(requirement, dict) or not _is_json_number(requirement.get("requiredApprovals")):
+        return {"ok": False, "reason": "authority payload is missing the signed approval requirement"}
+    problem = _signed_requirement_problem(requirement, requester_fields, expected, False)
     if problem:
         return {"ok": False, "reason": problem}
-    sealed_at, expires_at, nonce = payload.get("sealedAt"), payload.get("expiresAt"), payload.get("nonce", "")
-    sealed, expiry = _parse_rfc3339(sealed_at), _parse_rfc3339(expires_at)
-    if sealed is None or expiry is None:
-        return {"ok": False, "reason": "sealedAt/expiresAt is not a valid RFC3339 timestamp"}
-    if expiry < sealed:
-        return {"ok": False, "reason": "authority expires before it was sealed"}
-    now = as_of or datetime.now(timezone.utc)
-    if sealed.timestamp() > now.timestamp() + clock_skew_seconds:
-        return {"ok": False, "reason": "authority is sealed in the future"}
-    recomputed = canonical_agent_authority_payload(target, patterns, receipt.get("actionDescription", ""),
-        {"did": agent_did}, requester, requirement, nonce, sealed_at, expires_at, parent,
-        **_tenant_builder_kwargs(tenant_id))
-    if recomputed != receipt["canonicalPayload"]:
+    target, agent_did = expected.get("target"), expected.get("agentDid")
+    if not isinstance(target, str) or not target:
+        return {
+            "ok": False,
+            "reason": "expected['target'] is required — it must be YOUR target identifier, asserted "
+                      "independently of the authority (DIV Target Isolation)",
+        }
+    if not isinstance(agent_did, str) or not agent_did:
+        return {"ok": False, "reason": "expected['agentDid'] is required — name the agent whose authority you are checking"}
+    approvers = expected.get("approvers")
+    if not _js_truthy(approvers):
+        return {
+            "ok": False,
+            "reason": "expected['approvers'] is required — the sealing approvers MUST come from your own trust "
+                      "policy, never from the artifact (DIV Invariant 3)",
+        }
+    try:
+        recomputed = canonical_agent_authority_payload(
+            target, patterns, receipt.get("actionDescription"), {"did": agent_did}, requester,
+            _requirement_for_rebuild(requirement, requirement["signerClass"]), nonce, sealed_at, expires_at,
+            parent, **_tenant_builder_kwargs(tenant_id),
+        )
+    except (NonCanonicalValue, RecursionError, TypeError, ValueError, AttributeError) as exc:
+        return {"ok": False, "reason": f"authority payload is not canonicalizable: {exc}"}
+    if recomputed != canonical_payload:
         return {"ok": False, "reason": "target/agent/actionPatterns do not match what was sealed"}
-    if not allow_expired and now.timestamp() > expiry.timestamp() + clock_skew_seconds:
-        return {"ok": False, "reason": "authority has expired"}
+    if not allow_expired and now_ms > expiry_ms + skew_ms:
+        return {"ok": False, "reason": "authority has expired (pass allow_expired=True for audit re-verification)"}
     if receipt.get("sigAlg") == "AUTO_APPROVED":
-        return {"ok": False, "reason": "an agent authority cannot be auto-approved"}
-    signers, failures = _parity_signers(receipt, approvers, requirement, requester,
-        expected_origin=expected_origin, expected_rp_id=expected_rp_id,
-        require_user_verification=require_user_verification, allow_cross_origin=allow_cross_origin)
+        return {
+            "ok": False,
+            "reason": "an agent authority cannot be auto-approved — granting agent scope requires human signatures",
+        }
+    bound = _witness_bound_problem(receipt, "authority")
+    if bound:
+        return {"ok": False, "reason": bound}
+    key_only = _key_only_problem(requirement, approvers)
+    if key_only:
+        return {"ok": False, "reason": key_only}
+    signers, failures, refusal = _count_witnesses(
+        receipt, approvers, requirement, requester_fields,
+        (expected_origin, expected_rp_id, require_user_verification, allow_cross_origin),
+        "four-eyes: requester {did} cannot seal their own request",
+    )
+    if refusal:
+        return {"ok": False, "reason": refusal}
     if len(signers) < requirement["requiredApprovals"]:
-        return {"ok": False, "reason": "authority sealing quorum not met: " + "; ".join(failures)}
+        return {
+            "ok": False,
+            "reason": f"authority sealing quorum not met: {len(signers)} of "
+                      f"{_js_number_text(requirement['requiredApprovals'])} required approver signatures "
+                      f"verified{_failure_detail(failures)}",
+        }
     authority = {
         "agentDid": agent_did, "target": target,
-        "actionPatterns": sorted(set(patterns), key=lambda p: p.encode("utf-16-be")),
+        "actionPatterns": _sorted_js(set(patterns)),
         "parentReceiptHash": parent,
-        "nonce": nonce, "signers": sorted(signers), "sealedAt": sealed_at, "expiresAt": expires_at,
+        "nonce": nonce, "signers": _sorted_js(signers), "sealedAt": sealed_at, "expiresAt": expires_at,
     }
     if tenant_id is not None:
         authority["tenantId"] = tenant_id

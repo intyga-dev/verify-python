@@ -755,6 +755,9 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
                                             max_window_seconds=max_evidence_window_seconds,
                                             anchored_time=anchored_time)
     if require_execution_confirmed:
+        if commitment:
+            failed.append({"seq": "-", "reason":
+                           "Required confirmed execution: COMMITMENT_ONLY entries may conceal execution evidence"})
         if not execution["byNonce"]:
             failed.append({"seq": "-", "reason": "Required confirmed execution: the bundle records no execution"})
         for nonce, item in execution["byNonce"].items():

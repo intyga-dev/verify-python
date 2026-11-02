@@ -6,6 +6,11 @@ from pathlib import Path
 
 import intyga_verify
 
+try:
+    from ._api_names import localized
+except ImportError:  # run as a top-level module by unittest discovery
+    from _api_names import localized
+
 
 VECTORS = Path(__file__).parents[1] / "vectors" / "verifier-parity-vectors.json"
 CANONICAL_VECTORS = Path(__file__).parents[1] / "vectors" / "canonical-vectors.json"
@@ -82,6 +87,15 @@ def _run_evidence_cases(cases, keys):
                 assert result[prop] == case[prop], case["name"]
 
 
+def _assert_reason(case, result):
+    """``reasonIncludes`` (plain substring) and ``reason`` (exact), after the API-name rewrite."""
+    reason = result.get("reason")
+    if "reasonIncludes" in case:
+        assert localized(case["reasonIncludes"]) in (reason or ""), f'{case["name"]}: {reason}'
+    if "reason" in case:
+        assert reason == localized(case["reason"]), f'{case["name"]}: exact reason {reason!r}'
+
+
 def _run_approval_cases(section, keys):
     for case in section["cases"]:
         raw = {**section["expected"], **case.get("expected", {})}
@@ -93,10 +107,23 @@ def _run_approval_cases(section, keys):
                 did: [keys[key_id]["coseB64" if did in cose_dids else "spkiB64"] for key_id in ids]
                 for did, ids in raw["approverDids"].items()
             }
-            approvers = {"dids": list(resolved), "resolveKey": lambda did: resolved.get(did)}
+            throws_for = set(raw.get("resolverThrowsFor", []))
+
+            def resolve(did, resolved=resolved, throws_for=throws_for):
+                if did in throws_for:
+                    raise RuntimeError(f"resolver unavailable for {did}")
+                return resolved.get(did)
+
+            # resolverOmitted: a DID-mode anchor with no resolver at all.
+            approvers = {"dids": list(resolved)} if raw.get("resolverOmitted") is True else {
+                "dids": list(resolved), "resolveKey": resolve}
         else:
             approvers = {"publicKeys": [keys[key_id][encoding] for key_id in raw["approverKeyIds"]]}
+        # enrolledDevice section: key ids map to SPKI; a literal list passes through verbatim.
+        device_ids = raw.pop("enrolledDeviceKeyIds", None)
         expected = {**raw, "approvers": approvers}
+        if device_ids is not None:
+            expected["enrolledDeviceKeys"] = [keys[key_id]["spkiB64"] for key_id in device_ids]
         options = {**section["options"], **case.get("options", {})}
         result = intyga_verify.verify_approval_receipt(
             case["receipt"], expected, as_of=_at(options["asOf"]),
@@ -109,8 +136,7 @@ def _run_approval_cases(section, keys):
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
         if "signers" in case:
             assert result.get("signers") == case["signers"], case["name"]
-        if "reasonIncludes" in case:
-            assert case["reasonIncludes"] in result.get("reason", ""), f'{case["name"]}: {result.get("reason")}'
+        _assert_reason(case, result)
 
 
 def _run_platform_cases(section, keys):
@@ -127,8 +153,7 @@ def _run_platform_cases(section, keys):
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
         if "signers" in case:
             assert result.get("signers") == case["signers"], case["name"]
-        if "reasonIncludes" in case:
-            assert case["reasonIncludes"] in result.get("reason", ""), f'{case["name"]}: {result.get("reason")}'
+        _assert_reason(case, result)
 
 
 def _run_authority_cases(section, keys):
@@ -145,11 +170,72 @@ def _run_authority_cases(section, keys):
             assert result["authority"]["signers"] == case["signers"], case["name"]
         if "actionPatterns" in case:
             assert result["authority"]["actionPatterns"] == case["actionPatterns"], case["name"]
-        if "reasonIncludes" in case:
-            assert case["reasonIncludes"] in result.get("reason", ""), f'{case["name"]}: {result.get("reason")}'
+        _assert_reason(case, result)
+
+
+def _run_delegation_cases(section, keys):
+    assert section["cases"], "delegation"
+    for case in section["cases"]:
+        raw = {**section["expected"], **case.get("expected", {})}
+        expected = {**raw, "approvers": _did_approvers(raw["approverDids"], keys)}
+        expected.pop("approverDids", None)
+        options = {**section.get("options", {}), **case.get("options", {})}
+        result = intyga_verify.verify_delegation(
+            case["receipt"], expected, as_of=_at(options["asOf"]),
+            clock_skew_seconds=options.get("clockSkewSeconds", 30),
+        )
+        assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
+        delegation = result.get("delegation") or {}
+        if "signers" in case:
+            assert delegation.get("signers") == case["signers"], case["name"]
+        if "delegatedTo" in case:
+            assert delegation.get("delegatedTo") == case["delegatedTo"], case["name"]
+        if "delegatedQuorum" in case:
+            assert delegation.get("delegatedQuorum") == case["delegatedQuorum"], case["name"]
+        _assert_reason(case, result)
+
+
+_WITNESS_EXPECTATION_KEYS = {
+    "expectedOrigin": "expected_origin", "expectedRpId": "expected_rp_id",
+    "requireUserVerification": "require_user_verification", "allowCrossOrigin": "allow_cross_origin",
+}
+
+
+def _run_webauthn_witness_cases(cases):
+    assert cases, "webauthnWitness"
+    for case in cases:
+        # Absent expectation fields stay omitted; the vector's TS option names become this API's.
+        raw = case.get("expectation")
+        expectation = ({_WITNESS_EXPECTATION_KEYS.get(k, k): v for k, v in raw.items()}
+                       if isinstance(raw, dict) else raw)
+        result = intyga_verify.verify_webauthn_witness(case.get("witness"), expectation)
+        assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
+        reason = result.get("reason")
+        if "reason" in case:
+            assert reason == localized(case["reason"]), f'{case["name"]}: exact reason {reason!r}'
+        if "reasonPrefix" in case:
+            assert (reason or "").startswith(localized(case["reasonPrefix"])), f'{case["name"]}: {reason}'
 
 
 class TestVerifierParityVectors(unittest.TestCase):
+  def test_webauthn_witness_vectors(self):
+    _run_webauthn_witness_cases(_load()["webauthnWitness"]["cases"])
+
+  def test_delegation_seal_vectors(self):
+    vectors = _load()
+    _run_delegation_cases(vectors["delegation"], _keys(vectors))
+
+  def test_enrolled_device_vectors(self):
+    # DIV §4.3.2 enrolled approver devices: its own keys; the same harnesses as the sections of the
+    # same names.
+    section = _load()["enrolledDevice"]
+    for part in ("approvals", "delegation", "agentAuthority"):
+        assert section[part]["cases"], part
+    keys = {item["id"]: item for item in section["keys"]}
+    _run_approval_cases(section["approvals"], keys)
+    _run_delegation_cases(section["delegation"], keys)
+    _run_authority_cases(section["agentAuthority"], keys)
+
   def test_approval_signature_algorithm_and_four_eyes_vectors(self):
     vectors = _load()
     _run_approval_cases(vectors["approvals"], _keys(vectors))
@@ -242,6 +328,9 @@ class TestExecutionEvidenceVectors(unittest.TestCase):
           anchor_policy=case.get("policy"),
           external_keys={"rekor": rekor} if isinstance(rekor, str) else None)
         self.assertEqual(result["ok"], case["ok"], [f["reason"] for f in result["failed"]])
+        for prop in ("contentVerified", "commitmentOnly"):
+          if prop in case:
+            self.assertEqual(result[prop], case[prop], case["name"])
         expected = case["execution"]
         self.assertEqual({n: v["status"] for n, v in result["execution"]["byNonce"].items()}, expected["byNonce"])
         self.assertEqual([{"seq": c["seq"], "status": c["status"], "trusted": c["trusted"]}

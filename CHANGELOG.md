@@ -9,7 +9,32 @@ This distribution is **assembled at build time** rather than kept as a standalon
 entry below describes a change to that extracted surface, which usually arrives as a change to
 `packages/sdk-python` — check its changelog too when tracing a behaviour.
 
-## [Unreleased]
+## [2.3.0]
+
+Changes to the extracted verifier surface; see the `intyga-sdk` 2.3.0 entry for the full list.
+
+- DIV 1.3.0 enrolled approver devices (§4.3.2): `requirement.requireEnrolledDevice` is verified on
+  ordinary intents and refused when malformed, on other payload kinds, or with a hardware
+  requirement. `expected['enrolledDeviceKeys']` supplies the relying party's enrolled device keys;
+  under the field only an ES256 witness under one of them counts, and verification is refused
+  without the list. The requirement floor accepts `requireEnrolledDevice`.
+
+## [2.2.0]
+
+Changes to the extracted verifier surface; see the `intyga-sdk` 2.2.0 entry for the full list.
+
+- DIV 1.2.0 identity extensions: `requester.credentialIssuerDid` and `requirement.excludedSignerDids`
+  are verified, including excluded-controller key aliases. Present as null or another non-DID value,
+  either is refused at canonicalization and verification, as in the TypeScript reference.
+- `verify_webauthn_witness(witness, expectation)` verifies one WebAuthn assertion on its own, pinned
+  by the shared `webauthnWitness` parity vectors.
+- Check order and refusal texts follow the TypeScript reference throughout `verify_approval_receipt`,
+  `verify_delegation`, `verify_agent_authority` and `verify_platform_receipt`; an omitted or empty
+  `expected['nonce']` is refused before the nonce comparison.
+- A DID-mode resolver that raises while resolving an EXCLUDED identity's keys now refuses the
+  verification instead of contributing no keys.
+- Bundle verification with `require_execution_confirmed=True` fails closed on any covered
+  `COMMITMENT_ONLY` entry; ordinary inclusion verification still reports the redaction.
 
 ## [2.1.0]
 
