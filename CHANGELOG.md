@@ -9,6 +9,13 @@ This distribution is **assembled at build time** rather than kept as a standalon
 entry below describes a change to that extracted surface, which usually arrives as a change to
 `packages/sdk-python` — check its changelog too when tracing a behaviour.
 
+## [2.4.0]
+
+- Malformed witnesses are a refusal, never a silently non-verifying witness (audit A-04, 6 Nov 2026):
+  a `None` element, a non-dict element, a non-list `signatures`, or a missing, empty or non-string
+  `signature` refuses the whole artifact ("receipt carries a malformed witness…") from every entry
+  point. Extracted from `intyga-sdk` 2.4.0's `crypto.py`; see its changelog.
+
 ## [2.3.0]
 
 Changes to the extracted verifier surface; see the `intyga-sdk` 2.3.0 entry for the full list.

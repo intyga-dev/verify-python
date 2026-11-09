@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intyga-verify"
-version = "2.3.0"
+version = "2.4.0"
 description = "Offline verifier for INTYGA approval receipts — no INTYGA secret, no network"
 readme = "README.md"
 license = "Apache-2.0"

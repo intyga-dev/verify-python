@@ -1221,7 +1221,36 @@ def _key_only_problem(requirement: Dict[str, Any], approvers: Any) -> Optional[s
     return None
 
 
+_WITNESS_STRING_FIELDS = ("signerDid", "signerPublicKey", "sigAlg", "authenticatorData", "clientDataJSON")
+
+
+def _witness_problem(receipt: Dict[str, Any], artifact: str) -> Optional[str]:
+    """A ``signatures`` array carrying a malformed element — null, not an object, or without a
+    string signature — is refused before any element is counted. The array is one artifact: a null
+    beside a valid witness is malformed, never "one non-verifying witness" (audit A-04, 6 Nov 2026;
+    the reference's ``witnessProblem``)."""
+    sigs = receipt.get("signatures")
+    if sigs is None:
+        return None
+    if not isinstance(sigs, list):
+        return f"{artifact} signatures is not an array"
+    for witness in sigs:
+        if not isinstance(witness, dict):
+            return f"{artifact} carries a malformed witness"
+        signature = witness.get("signature")
+        if not isinstance(signature, str) or not signature:
+            return f"{artifact} carries a malformed witness: signature is not a string"
+        for field in _WITNESS_STRING_FIELDS:
+            value = witness.get(field)
+            if value is not None and not isinstance(value, str):
+                return f"{artifact} carries a malformed witness: {field} is not a string"
+    return None
+
+
 def _witness_bound_problem(receipt: Dict[str, Any], artifact: str) -> Optional[str]:
+    malformed = _witness_problem(receipt, artifact)
+    if malformed:
+        return malformed
     witnesses = _witnesses_of(receipt)
     if not witnesses:
         return f"{artifact} missing signature material"
