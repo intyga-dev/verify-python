@@ -12,6 +12,10 @@ Depends only on [`cryptography`](https://pypi.org/project/cryptography/). This i
 pip install intyga-verify
 ```
 
+Hybrid `ES256+ML-DSA-65` witnesses and `ML-DSA-65` DEWP anchors (ADR 032) need ML-DSA-65 from
+`cryptography` 48 or later: `pip install "intyga-verify[pq]"`. Without it they are refused with a
+stated reason, never skipped or counted.
+
 ## Verify an approval receipt
 
 ```python

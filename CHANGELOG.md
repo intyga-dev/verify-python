@@ -9,6 +9,22 @@ This distribution is **assembled at build time** rather than kept as a standalon
 entry below describes a change to that extracted surface, which usually arrives as a change to
 `packages/sdk-python` — check its changelog too when tracing a behaviour.
 
+## [2.5.0]
+
+Changes to the extracted verifier surface; see the `intyga-sdk` 2.5.0 entry for the full list.
+
+- DIV 1.4.0 / DEWP 1.2.0 hybrid post-quantum witnesses (ADR 032): `ES256+ML-DSA-65` dual witnesses
+  (both halves required, never retried as ES256), `requirement.requirePostQuantum` and the matching
+  requirement-floor field, dual DEWP leaves, `ML-DSA-65` anchors and the anchor policy's
+  `requiredAlgorithms`. Quorum treats a dual key and its P-256 component as one key; a trusted dual
+  key never verifies a plain ES256 witness, and an ES256 SPKI with trailing bytes is refused.
+- The new module `intyga_verify.dual_signature` ships with the verifier (it is imported by the
+  extracted `crypto.py` and the ledger modules).
+- ML-DSA-65 needs `cryptography` 48 or later, available as the new optional extra
+  `pip install "intyga-verify[pq]"`; the base `cryptography>=40` floor is unchanged. Without it every
+  dual witness, `ML-DSA-65` anchor and `ML-DSA-65` `requiredAlgorithms` entry is refused with a stated
+  reason, and a dual DEWP leaf is `not_checked` — never skipped, never counted.
+
 ## [2.4.0]
 
 - Malformed witnesses are a refusal, never a silently non-verifying witness (audit A-04, 6 Nov 2026):

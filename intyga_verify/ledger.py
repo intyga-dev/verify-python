@@ -261,8 +261,15 @@ def anchor_preimage(anchor: Dict[str, str]) -> str:
     )
 
 
+#: DEWP §5.2 anchor algorithm registry. ``ML-DSA-65`` (ADR 032): pure ML-DSA-65, EMPTY context, over
+#: the raw 32-byte digest, key as the 1974-byte SPKI — refused on a runtime without ML-DSA.
+ANCHOR_ALGORITHMS = ("ES256", "Ed25519", "RSA-PSS", "ML-DSA-65")
+
+#: ML-DSA-65 (FIPS 204) signature size; an ML-DSA-65 anchor signature of any other length is refused.
+ML_DSA_65_ANCHOR_SIGNATURE_LENGTH = 3309
+
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-_SEQ = re.compile(r"[0-9]{1,20}")
+_SEQ =re.compile(r"[0-9]{1,20}")
 _DEWP_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
 
 
@@ -287,7 +294,7 @@ def is_well_formed_anchor(anchor: Any) -> bool:
         and parse_anchor_timestamp_ms(anchor.get("timestamp")) is not None
         and isinstance(anchor.get("issuer"), str)
         # §5.2 algorithm registry: the label is signed, so any other one is not a §5.2 anchor at all.
-        and anchor.get("algorithm") in ("ES256", "Ed25519", "RSA-PSS")
+        and anchor.get("algorithm") in ANCHOR_ALGORITHMS
         and isinstance(anchor.get("seqStart"), str) and _SEQ.fullmatch(anchor["seqStart"])
         and isinstance(anchor.get("seqEnd"), str) and _SEQ.fullmatch(anchor["seqEnd"])
         and isinstance(anchor.get("chainHash"), str) and _HEX64.fullmatch(anchor["chainHash"])
@@ -300,12 +307,13 @@ def anchor_digest_hex(anchor: Dict[str, str]) -> str:
 
 
 def verify_anchor_signature(anchor: Dict[str, Any], public_key_spki_b64: str) -> bool:
-    """Verify one ES256, Ed25519 or RSA-PSS anchor under a caller-pinned SPKI key.
+    """Verify one ES256, Ed25519, RSA-PSS or ML-DSA-65 anchor under a caller-pinned SPKI key.
 
-    The message is the raw domain-separated digest; quorum is a separate check.
+    The message is the raw domain-separated digest; quorum is a separate check. An ML-DSA-65 anchor on a
+    runtime without ML-DSA (``cryptography < 48``) does not verify — refused, never skipped.
     """
     try:
-        if not is_well_formed_anchor(anchor) or anchor.get("algorithm") not in ("ES256", "Ed25519", "RSA-PSS"):
+        if not is_well_formed_anchor(anchor) or anchor.get("algorithm") not in ANCHOR_ALGORITHMS:
             return False
         signature_b64 = anchor.get("signature")
         if not isinstance(signature_b64, str) or not signature_b64:
@@ -323,10 +331,19 @@ def verify_anchor_signature(anchor: Dict[str, Any], public_key_spki_b64: str) ->
         # exists to admit, from issuers the producer does not control — decoded to different bytes
         # here and read as an invalid signature on input the TS reference accepts.
         from .crypto import base64_decode_flexible
+        from .dual_signature import ml_dsa_65_public_key, verify_ml_dsa_65
 
-        public_key = serialization.load_der_public_key(base64_decode_flexible(public_key_spki_b64))
         digest = bytes.fromhex(anchor_digest_hex(anchor))
         signature = base64_decode_flexible(signature_b64)
+        if anchor["algorithm"] == "ML-DSA-65":
+            # Pure ML-DSA-65, empty context, over the raw digest. The key is pinned to ML-DSA-65 (it
+            # raises otherwise, and without ML-DSA support), so another ML-DSA parameter set or any
+            # other key type can never verify under this label.
+            ml_key = ml_dsa_65_public_key(base64_decode_flexible(public_key_spki_b64))
+            if len(signature) != ML_DSA_65_ANCHOR_SIGNATURE_LENGTH:
+                return False
+            return verify_ml_dsa_65(ml_key, digest, signature)
+        public_key = serialization.load_der_public_key(base64_decode_flexible(public_key_spki_b64))
         if anchor["algorithm"] == "Ed25519":
             if not isinstance(public_key, ed25519.Ed25519PublicKey):
                 return False

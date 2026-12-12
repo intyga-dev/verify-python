@@ -84,6 +84,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .dual_signature import (
+    DUAL_SIG_ALG,
+    ML_DSA_UNSUPPORTED_REASON,
+    dual_key_identity,
+    dual_key_p256_point,
+    exact_spki_der,
+    ml_dsa_supported,
+    parse_dual_public_key,
+    verify_dual_signature,
+)
+
 # WebAuthn authenticatorData flag bits (WebAuthn L3 §6.1).
 AUTH_DATA_FLAG_UP = 0x01  # User Present
 AUTH_DATA_FLAG_UV = 0x04  # User Verified
@@ -315,6 +326,7 @@ def _canonical_common(
     if "excludedSignerDids" in requirement and not _valid_signer_exclusions(requirement["excludedSignerDids"]):
         raise NonCanonicalValue("excludedSignerDids must be a DID array")
     device = _enrolled_device_field(requirement, ordinary)
+    post_quantum = _post_quantum_field(requirement, ordinary)
     requester_out = {"did": requester.get("did", ""), "attestation": attestation}
     if "credentialIssuerDid" in requester:
         requester_out["credentialIssuerDid"] = requester["credentialIssuerDid"]
@@ -339,6 +351,7 @@ def _canonical_common(
             set(requirement["excludedSignerDids"]), key=lambda did: did.encode("utf-16-be")
         )
     requirement_out.update(device)
+    requirement_out.update(post_quantum)
     return requester_out, requirement_out
 
 
@@ -394,6 +407,60 @@ def _enrolled_device_structure_problem(requirement: Dict[str, Any], ordinary: bo
     return None
 
 
+#: ADR 032 / DIV §5 step 3f reasons. Identical text in every port (pinned by verifier-parity-vectors.json).
+POST_QUANTUM_MALFORMED_REASON = "requirement.requirePostQuantum must be omitted or true (DIV §4.3.2)"
+POST_QUANTUM_ORDINARY_ONLY_REASON = (
+    "requirePostQuantum is defined only for ordinary approval intents (DIV §4.3.2)"
+)
+POST_QUANTUM_WITH_HARDWARE_REASON = (
+    "requirePostQuantum cannot be combined with requireHardwareKey or allowedAaguids (DIV §4.3.2)"
+)
+
+
+def _post_quantum_field(requirement: Dict[str, Any], ordinary: bool) -> Dict[str, Any]:
+    """The optional ``requirePostQuantum`` member, or nothing (ADR 032, DIV §4.3.2). Same encoding rules
+    as ``requireEnrolledDevice``: serialized only as the literal ``true``, refused on any other payload
+    kind and together with a WebAuthn hardware requirement (no WebAuthn witness can be dual)."""
+    if "requirePostQuantum" not in requirement:
+        return {}
+    value = requirement["requirePostQuantum"]
+    if value is False:
+        return {}
+    if value is not True:
+        raise NonCanonicalValue("requirePostQuantum must be a boolean")
+    if not ordinary:
+        raise NonCanonicalValue(POST_QUANTUM_ORDINARY_ONLY_REASON)
+    aaguids = requirement.get("allowedAaguids")
+    if _js_truthy(requirement.get("requireHardwareKey")) or (isinstance(aaguids, list) and len(aaguids) > 0):
+        raise NonCanonicalValue(POST_QUANTUM_WITH_HARDWARE_REASON)
+    return {"requirePostQuantum": True}
+
+
+def _post_quantum_structure_problem(requirement: Dict[str, Any], ordinary: bool) -> Optional[str]:
+    """DIV §5 step 3f (ADR 032), the ``requirePostQuantum`` twin of step 3e: absent, or exactly ``true``
+    on an ordinary intent with no WebAuthn hardware requirement — value, payload kind, hardware
+    combination, in that order."""
+    if "requirePostQuantum" not in requirement:
+        return None
+    if requirement["requirePostQuantum"] is not True:
+        return POST_QUANTUM_MALFORMED_REASON
+    if not ordinary:
+        return POST_QUANTUM_ORDINARY_ONLY_REASON
+    if requires_hardware_credential(requirement):
+        return POST_QUANTUM_WITH_HARDWARE_REASON
+    return None
+
+
+def _enrolled_key_identity(key: str) -> bytes:
+    """Exact key identity for the enrolled-device list (DIV §4.3.2, ADR 032). Unlike
+    :func:`_key_fingerprint` it does NOT alias a dual key with its P-256 component: an enrolled dual
+    key matches only a witness verified under that dual key, and an enrolled P-256 key only a witness
+    verified under P-256."""
+    if parse_dual_public_key(key) is not None:
+        return dual_key_identity(key)
+    return _key_fingerprint(key)
+
+
 def _enrolled_device_fingerprints(expected: Dict[str, Any]) -> "set | str":
     """DIV §5 step 3e, list half: the caller's enrolled device keys as key fingerprints (so SPKI and
     COSE spellings of one key match, like the one-key-one-person rule), or a refusal reason. Only
@@ -406,7 +473,7 @@ def _enrolled_device_fingerprints(expected: Dict[str, Any]) -> "set | str":
         return ENROLLED_DEVICE_KEYS_MALFORMED_REASON
     if not keys:
         return ENROLLED_DEVICE_KEYS_REQUIRED_REASON
-    return {_key_fingerprint(k) for k in keys}
+    return {_enrolled_key_identity(k) for k in keys}
 
 
 def canonical_offline_intent_payload(
@@ -566,7 +633,9 @@ def verify_ecdsa_p256(public_key_b64: str, payload: str, signature_b64: str) -> 
     """Verify an ECDSA P-256 signature (IEEE-P1363 64-byte or ASN.1 DER) against a SPKI public key."""
     try:
         pub_bytes = base64_decode_flexible(public_key_b64)
-        public_key = serialization.load_der_public_key(pub_bytes)
+        # Exact SPKI: a 2065-byte dual key must never verify a plain ES256 signature by its P-256
+        # component (ADR 032 key identity).
+        public_key = serialization.load_der_public_key(exact_spki_der(pub_bytes))
 
         # Pin the key to EC / P-256. load_der_public_key accepts RSA and other curves just as happily,
         # and the receipt claims ES256 — so enforce the label rather than trusting it. The key is
@@ -906,7 +975,7 @@ def _requirement_floor_problem(requirement: Dict[str, Any], expected: Any) -> "s
 
     ``expected["requirement"]`` (optional, STRONGLY RECOMMENDED) is
     ``{"requiredApprovals": int >= 1, "requesterCannotApprove": bool, "requireHardwareKey": bool,
-    "requireEnrolledDevice": bool}`` (every flag defaults False). Only strictly weaker signed values are refused. Absent means "no
+    "requireEnrolledDevice": bool, "requirePostQuantum": bool}`` (every flag defaults False). Only strictly weaker signed values are refused. Absent means "no
     floor" (legacy behaviour); a malformed floor fails CLOSED rather than silently meaning "no floor".
     """
     floor = expected.get("requirement") if isinstance(expected, dict) else None
@@ -923,6 +992,7 @@ def _requirement_floor_problem(requirement: Dict[str, Any], expected: Any) -> "s
         or ("requesterCannotApprove" in floor and not isinstance(floor["requesterCannotApprove"], bool))
         or ("requireHardwareKey" in floor and not isinstance(floor["requireHardwareKey"], bool))
         or ("requireEnrolledDevice" in floor and not isinstance(floor["requireEnrolledDevice"], bool))
+        or ("requirePostQuantum" in floor and not isinstance(floor["requirePostQuantum"], bool))
         or ("excludedSignerDids" in floor and not _valid_signer_exclusions(floor["excludedSignerDids"]))
     ):
         return ("expected['requirement'] is malformed: requiredApprovals must be an integer of at least 1 "
@@ -943,6 +1013,9 @@ def _requirement_floor_problem(requirement: Dict[str, Any], expected: Any) -> "s
         return f"{WEAKER_REQUIREMENT_REASON}: it does not require a hardware key (DIV §5 step 3d)"
     if floor.get("requireEnrolledDevice") is True and requirement.get("requireEnrolledDevice") is not True:
         return (f"{WEAKER_REQUIREMENT_REASON}: it does not require an enrolled approver device "
+                "(DIV §5 step 3d)")
+    if floor.get("requirePostQuantum") is True and requirement.get("requirePostQuantum") is not True:
+        return (f"{WEAKER_REQUIREMENT_REASON}: it does not require a post-quantum witness "
                 "(DIV §5 step 3d)")
     return None
 
@@ -1111,20 +1184,25 @@ def _requirement_for_rebuild(requirement: Dict[str, Any], signer_class: str) -> 
     # check (DIV §5 step 3e) refuses every other shape first.
     if requirement.get("requireEnrolledDevice") is True:
         rebuilt["requireEnrolledDevice"] = True
+    # The same holds for requirePostQuantum (DIV §5 step 3f, ADR 032).
+    if requirement.get("requirePostQuantum") is True:
+        rebuilt["requirePostQuantum"] = True
     return rebuilt
 
 
 def _signed_requirement_problem(
     requirement: Dict[str, Any], requester: Dict[str, Any], expected: Any, ordinary: bool
 ) -> Optional[str]:
-    """DIV §4.3.2 + §5 steps 3e/3d, in the reference's order: quorum minimum, identity extensions,
-    signer class, the ``requireEnrolledDevice`` structure, then the caller's floor. ``ordinary`` is
-    whether the payload type is ``div-intent-verification`` (the only kind that may carry the field)."""
+    """DIV §4.3.2 + §5 steps 3e/3f/3d, in the reference's order: quorum minimum, identity extensions,
+    signer class, the ``requireEnrolledDevice`` structure (3e), the ``requirePostQuantum`` structure
+    (3f), then the caller's floor. ``ordinary`` is whether the payload type is
+    ``div-intent-verification`` (the only kind that may carry either field)."""
     return (
         _quorum_problem(requirement)
         or _identity_extensions_problem(requester, requirement)
         or _signer_class_problem(requirement)
         or _enrolled_device_structure_problem(requirement, ordinary)
+        or _post_quantum_structure_problem(requirement, ordinary)
         or _requirement_floor_problem(requirement, expected)
     )
 
@@ -1184,10 +1262,18 @@ def _count_witnesses(
             if synced:
                 failures.append(synced)
                 continue
-        # DIV §5 step 7: under requireEnrolledDevice only an ES256 witness under one of the caller's
-        # enrolled device keys counts. The key compared is the TRUSTED one it verified under.
+        # ADR 032 (DIV §5 step 7 analogue): under requirePostQuantum only a verified dual witness counts.
+        if requirement.get("requirePostQuantum") is True and witness.get("sigAlg") != DUAL_SIG_ALG:
+            failures.append(
+                f"signer {witness.get('signerDid')} did not sign with an ES256+ML-DSA-65 witness, but the "
+                "signed policy requires a post-quantum witness"
+            )
+            continue
+        # DIV §5 step 7: under requireEnrolledDevice only an ES256 (or dual) witness under one of the
+        # caller's enrolled device keys counts. The key compared is the TRUSTED one it verified under,
+        # by exact identity: a dual key and its P-256 component are different enrolled keys.
         if enrolled_devices is not None and (
-            witness.get("sigAlg") == "WEBAUTHN" or _key_fingerprint(matched_key) not in enrolled_devices
+            witness.get("sigAlg") == "WEBAUTHN" or _enrolled_key_identity(matched_key) not in enrolled_devices
         ):
             failures.append(
                 f"signer {witness.get('signerDid')} did not sign with an enrolled approver device key, "
@@ -1921,7 +2007,12 @@ def _candidate_keys(approvers: Dict[str, Any], witness: Dict[str, Any], restrict
 
 
 def _key_fingerprint(key: str) -> bytes:
-    """Normalize SPKI and COSE encodings of one P-256 public point."""
+    """Normalize SPKI and COSE encodings of one P-256 public point — and, ADR 032, a dual key to its
+    P-256 component, so for distinct-key counting (quorum, §4.4.6 aliasing) a dual key, its P-256
+    component and two dual keys sharing one compare equal. Never a trust decision."""
+    dual_point = dual_key_p256_point(key)
+    if dual_point is not None:
+        return b"p256:" + dual_point[0] + dual_point[1]
     try:
         decoded = base64_decode_flexible(key)
         fingerprint = decoded
@@ -1939,6 +2030,14 @@ def _key_fingerprint(key: str) -> bytes:
             return base64_decode_flexible(key)
         except Exception:
             return key.encode("utf-8", "surrogatepass")
+
+
+def signing_key_alias_identity(key: str) -> bytes:
+    """The distinct-key identity of a key string (DIV §4.4.6, ADR 032): the P-256 point for an SPKI, a
+    COSE_Key or a dual key's P-256 component, so encodings of one key — and a dual key and its P-256
+    component, or two dual keys sharing one — compare equal; otherwise the decoded bytes. For duplicate
+    and aliasing checks only, never a trust decision. The reference's ``signingKeyAliasIdentity``."""
+    return _key_fingerprint(key)
 
 
 KEY_ONLY_FOUR_EYES_REASON = (
@@ -2021,6 +2120,16 @@ def _verify_witness(
     if sig_alg == "AUTO_APPROVED" or (sig_alg is not None and not isinstance(sig_alg, str)):
         return False, "unsupported witness signature algorithm"
     signature = witness.get("signature")
+    # ADR 032: the dual label is recognised, so it is verified as dual or refused — never retried as
+    # ES256 (the match is case-sensitive: any other spelling is an unknown label and falls back). A
+    # trusted P-256-only key fails the dual layout check, and a trusted dual key never verifies a plain
+    # ES256 witness (verify_ecdsa_p256 takes an exact SPKI only).
+    if sig_alg == DUAL_SIG_ALG:
+        if not ml_dsa_supported():
+            return False, ML_DSA_UNSUPPORTED_REASON
+        if not verify_dual_signature(trusted_key, canonical_payload, signature):
+            return False, "ES256+ML-DSA-65 dual signature does not verify against the trusted signer key"
+        return True, None
     if sig_alg != "WEBAUTHN":
         if not isinstance(signature, str) or not verify_ecdsa_p256(trusted_key, canonical_payload, signature):
             return False, "signature does not verify against the trusted signer key"
@@ -2057,7 +2166,7 @@ def _webauthn_public_key(der: bytes) -> ec.EllipticCurvePublicKey:
     """A caller-supplied P-256 credential key: DER SPKI (a SEQUENCE, 0x30) or a COSE_Key (a CBOR map)."""
     if der[:1] != b"\x30":
         return _cose_public_key(der)
-    key = serialization.load_der_public_key(der)
+    key = serialization.load_der_public_key(exact_spki_der(der))
     if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValueError("public key is not a P-256 key")
     return key
@@ -2512,4 +2621,56 @@ def verify_agent_delegation_chain(
 
 
 # ── Policy Crypto Namespace ───────────────────────────────────────────────────
+
+_ORG_KEY_FILE_FORMAT = "intyga-org-key-v2"
+_ML_KEM_768_PUBLIC_KEY_BYTES = 1184
+_ML_KEM_768_SEED_BYTES = 64
+
+
+def _parse_org_key_file(text: str) -> Tuple[str, Optional[str]]:
+    """(rsa PKCS#8 b64, ML-KEM-768 seed b64 or None) from an org key file in either format."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not t:
+        raise ValueError("empty org key file")
+    if not t.startswith("{"):
+        return t, None
+    try:
+        o = json.loads(t)
+    except ValueError:
+        raise ValueError("malformed org key file") from None
+    if (
+        not isinstance(o, dict)
+        or sorted(o.keys()) != ["format", "mlKem768Seed", "rsaPkcs8"]
+        or o["format"] != _ORG_KEY_FILE_FORMAT
+        or not isinstance(o["rsaPkcs8"], str)
+        or not o["rsaPkcs8"]
+        or not isinstance(o["mlKem768Seed"], str)
+    ):
+        raise ValueError("malformed org key file")
+    if len(base64_decode_flexible(o["mlKem768Seed"])) != 64:
+        raise ValueError("malformed org key file")
+    return o["rsaPkcs8"], o["mlKem768Seed"]
+
+
+def _mlkem_module():
+    """``cryptography``'s ML-KEM module, or a stated refusal when the installed version lacks it."""
+    import importlib
+
+    try:
+        mlkem = importlib.import_module("cryptography.hazmat.primitives.asymmetric.mlkem")  # cryptography >= 48
+    except ImportError:
+        raise ValueError(
+            "v2 policy blobs need ML-KEM-768, which the installed 'cryptography' does not provide "
+            "(install intyga-sdk[pq] / cryptography>=48)"
+        ) from None
+    return mlkem
+
+
+def _hkdf_sha256_32(ikm: bytes, info: bytes) -> bytes:
+    """HKDF-SHA256 with an empty salt and L = 32 (RFC 5869), over HMAC. Written out because the v2
+    info (16 + 1088 + RSA modulus bytes) exceeds the 1024-byte info cap some HKDF backends enforce;
+    an empty salt is HashLen zero bytes (§2.2), which HMAC treats as an empty key."""
+    prk = hmac.new(b"\x00" * 32, ikm, hashlib.sha256).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
 

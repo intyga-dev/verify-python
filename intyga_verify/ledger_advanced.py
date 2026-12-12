@@ -10,10 +10,11 @@ import re
 from typing import Any, Dict
 
 from .ledger import (
-    anchor_digest_hex, is_well_formed_anchor, leaf_hash, parse_anchor_timestamp_ms,
+    ANCHOR_ALGORITHMS, anchor_digest_hex, is_well_formed_anchor, leaf_hash, parse_anchor_timestamp_ms,
     verify_anchor_signature, verify_inclusion_proof,
 )
 from .rfc3161 import verify_rfc3161_anchor
+from .dual_signature import DUAL_SIG_ALG, ML_DSA_UNSUPPORTED_REASON, ml_dsa_supported, verify_dual_signature
 
 EVIDENCE_BUNDLE_KIND = "dewp.audit.evidence-bundle"
 CHAIN_TAG = b"\x04"
@@ -86,10 +87,13 @@ def verify_audit_signature(c, policy=None, evidence_policy=None, anchored_time_m
         return result("not_checked", "Signature algorithm is missing.")
     if not alg or alg == "AUTO_APPROVED":
         return result("not_applicable", "No human signature is declared.")
-    if alg not in ("ES256", "WEBAUTHN"):
+    if alg not in ("ES256", "WEBAUTHN", DUAL_SIG_ALG):
         return result("not_checked", "Unsupported signature algorithm.")
     if not c.get("signature") or not c.get("signedPayload"):
         return result("not_checked", "Signature or signed payload is missing.")
+    # ADR 032: a runtime without ML-DSA reports a dual leaf unchecked, with the reason — never invalid.
+    if alg == DUAL_SIG_ALG and not ml_dsa_supported():
+        return result("not_checked", ML_DSA_UNSUPPORTED_REASON)
     if (policy is not None or evidence_policy is not None) and is_execution_evidence_leaf(c):
         if alg != "ES256":
             return result("not_checked", "Evidence statements are signed with ES256 only.")
@@ -97,11 +101,14 @@ def verify_audit_signature(c, policy=None, evidence_policy=None, anchored_time_m
             return result("not_checked", "No caller-trusted key for this evidence source.")
         evidence = verify_evidence_signature(c, evidence_policy, anchored_time_ms)
         return result(evidence["status"], evidence["reason"], evidence["trusted"])
-    if policy is None and alg == "ES256":
+    if policy is None and alg in ("ES256", DUAL_SIG_ALG):
         if not c.get("signerPublicKey"):
             return result("not_checked", "Signer public key is missing.")
+        # A dual leaf verifies from the Core preimage (`signedPayload` gives M), both halves.
+        embedded_ok = (verify_dual_signature(c["signerPublicKey"], c["signedPayload"], c["signature"])
+                       if alg == DUAL_SIG_ALG else verify_embedded_signature(c))
         return (result("verified", "Signature valid under embedded key; signer identity is not established.")
-                if verify_embedded_signature(c) else result("invalid", "Signature does not verify."))
+                if embedded_ok else result("invalid", "Signature does not verify."))
     keys = (policy or {}).get("trustedSigners", {}).get(c.get("signerDid"))
     if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
         return result("not_checked", "No caller-trusted key for this signer.")
@@ -260,7 +267,23 @@ def verify_anchor_quorum(anchors, daily_root, policy, resolve_key, *, divergence
     if type(max_lag) not in (int, float):
         return {"ok": False, "verifiedIssuers": [], "divergence": False, "reason": "invalid maxAnchorLagSeconds",
                 "witnessTimes": {}}
-    trusted = [a for a in anchors if a.get("issuer") in policy["trustedIssuers"]]
+    # ADR 032 / DEWP §5.3 `requiredAlgorithms`: validated first, so a malformed or unknown entry refuses
+    # and is never read as "no requirement". ML-DSA-65 is unknown to a runtime without ML-DSA.
+    required_algorithms = policy.get("requiredAlgorithms") if "requiredAlgorithms" in policy else None
+    if "requiredAlgorithms" in policy:
+        if not isinstance(required_algorithms, list) or any(not isinstance(a, str) for a in required_algorithms):
+            return {"ok": False, "verifiedIssuers": [], "divergence": False,
+                    "reason": "anchor policy requiredAlgorithms must be an array of algorithm names",
+                    "witnessTimes": {}}
+        from .dual_signature import ml_dsa_supported
+        unknown = next((a for a in required_algorithms
+                        if a not in ANCHOR_ALGORITHMS or (a == "ML-DSA-65" and not ml_dsa_supported())), None)
+        if unknown is not None:
+            return {"ok": False, "verifiedIssuers": [], "divergence": False,
+                    "reason": f"anchor policy requires algorithm {json.dumps(unknown, ensure_ascii=False)}, "
+                              "which this verifier does not support",
+                    "witnessTimes": {}}
+    trusted =[a for a in anchors if a.get("issuer") in policy["trustedIssuers"]]
     rekor_scope = (external_keys or {}).get("rekor_issuer", (external_keys or {}).get("rekorIssuer"))
     rekor_allowed = lambda issuer: rekor_scope == issuer or rekor_scope is None and len(set(policy["trustedIssuers"])) == 1
     submitter_keys = (external_keys or {}).get("rekorSubmitterKeys") or (external_keys or {}).get("rekor_submitter_keys")
@@ -320,6 +343,9 @@ def verify_anchor_quorum(anchors, daily_root, policy, resolve_key, *, divergence
                     "reason": "anchor divergence: trusted issuer signed a different root for this checkpoint",
                     "witnessTimes": {}}
     verified, tsa_unverified, notes, witness_times = [], 0, [], {}
+    # Algorithms of counted SELF (kind-less) anchors, for `requiredAlgorithms`: only their signature is
+    # checked under the labelled algorithm; an external witness's label is the producer's claim.
+    counted_algorithms = set()
     for anchor in trusted:
         if anchor.get("dailyRoot") != daily_root:
             continue
@@ -346,14 +372,21 @@ def verify_anchor_quorum(anchors, daily_root, policy, resolve_key, *, divergence
                 continue
         if anchor["issuer"] not in verified:
             verified.append(anchor["issuer"])
+        if anchor.get("kind") in (None, "SELF"):
+            counted_algorithms.add(anchor["algorithm"])
     if tsa_unverified:
         notes.append(f"{tsa_unverified} RFC 3161 TSA anchor(s) not verified; configure RFC3161 trust/OpenSSL or inspect evidence")
     present = len({a["issuer"] for a in trusted if a.get("dailyRoot") == daily_root})
     required = max(policy["requiredAnchors"], present) if policy["quorum"] == "ALL_MUST_AGREE" else policy["requiredAnchors"]
-    result = {"ok": len(verified) >= required, "verifiedIssuers": verified, "divergence": False,
+    missing = list(dict.fromkeys(a for a in (required_algorithms or []) if a not in counted_algorithms))
+    quorum_met = len(verified) >= required
+    result = {"ok": quorum_met and not missing, "verifiedIssuers": verified, "divergence": False,
               "witnessTimes": witness_times}
-    if not result["ok"]:
+    # The quorum shortfall takes precedence over a missing algorithm.
+    if not quorum_met:
         result["reason"] = f"anchor quorum not met ({len(verified)}/{required})"
+    elif missing:
+        result["reason"] = f"no counted anchor carries required algorithm(s) {', '.join(missing)}"
     if notes:
         result["note"] = "; ".join(notes)
     return result

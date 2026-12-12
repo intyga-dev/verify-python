@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intyga-verify"
-version = "2.4.0"
+version = "2.5.0"
 description = "Offline verifier for INTYGA approval receipts — no INTYGA secret, no network"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,6 +13,10 @@ authors = [{ name = "INTYGA" }]
 keywords = ["verification", "receipts", "webauthn", "es256", "audit", "offline"]
 requires-python = ">=3.10"
 dependencies = ["cryptography>=40.0.0"]
+
+[project.optional-dependencies]
+# ADR 032: ML-DSA-65 for ES256+ML-DSA-65 witnesses and ML-DSA-65 anchors. Without it they are refused.
+pq = ["cryptography>=48"]
 
 [project.urls]
 Homepage = "https://www.intyga.com"

@@ -20,6 +20,34 @@ def _load():
     return json.loads(VECTORS.read_text(encoding="utf-8"))
 
 
+#: Whether this runtime has ML-DSA (cryptography >= 48, the `pq` extra). Without it every case that
+#: needs ML-DSA — a dual witness, a dual leaf, an ML-DSA-65 anchor or `requiredAlgorithms` entry — must
+#: REFUSE (ADR 032 decision 9); every other case runs exactly as with it.
+PQ = intyga_verify.ml_dsa_supported()
+#: Per-section tallies, printed once at the end: cases fully checked against the vector, and cases
+#: that were held to the fail-closed rule because this runtime has no ML-DSA.
+TALLY = {}
+
+
+def _tally(section, outcome):
+    TALLY.setdefault(section, {"checked": 0, "refused-without-ml-dsa": 0})[outcome] += 1
+
+
+def _needs_ml_dsa(case):
+    """The case's inputs (not its expected reason text) carry a dual witness or leaf, an ML-DSA-65
+    anchor, or an ML-DSA-65 `requiredAlgorithms` entry."""
+    inputs = {k: v for k, v in case.items() if k not in ("name", "reason", "reasonIncludes", "why")}
+    return "ML-DSA-65" in json.dumps(inputs)
+
+
+def tearDownModule():
+    import sys
+    for section, counts in sorted(TALLY.items()):
+        print(f"[verifier-parity] {section}: {counts['checked']} checked, "
+              f"{counts['refused-without-ml-dsa']} refused as unsupported (ML-DSA {'on' if PQ else 'off'})",
+              file=sys.stderr)
+
+
 def _at(raw):
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
@@ -50,18 +78,32 @@ def _external_keys(options, keys):
     }
 
 
-def _run_bundle_cases(cases, keys, default_policy):
+def _run_bundle_cases(cases, keys, default_policy, section="bundles"):
     """``default_policy`` is the `bundles` section's; the hardening section applies a policy only when a
     case carries one."""
     for case in cases:
         options = case.get("options", {})
+        # postQuantum section: caller signer trust by key id, and requireSignatures.
+        signer_ids = options.get("signerKeyIds")
+        signature_policy = ({"trustedSigners": {did: [keys[i]["spkiB64"] for i in ids]
+                                                for did, ids in signer_ids.items()}}
+                            if signer_ids else None)
         result = intyga_verify.ledger.verify_bundle(
             case["bundle"], trusted_root=options.get("trustedRoot"),
             anchors=options.get("divergenceAnchors"), anchor_policy=case.get("policy", default_policy),
             resolve_anchor_key=lambda anchor: keys.get(anchor.get("keyId"), {}).get("spkiB64"),
             external_keys=_external_keys(options, keys),
             trusted_checkpoint=options.get("trustedCheckpoint"),
+            signature_policy=signature_policy,
+            require_signatures=options.get("requireSignatures") is True,
         )
+        if not PQ and _needs_ml_dsa(case):
+            # No ML-DSA in this runtime: a case that passes with it must now refuse (fail closed),
+            # never pass; a refusal stays a refusal.
+            assert result["ok"] is False, f'{case["name"]}: verified without ML-DSA support'
+            _tally(section, "refused-without-ml-dsa")
+            continue
+        _tally(section, "checked")
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("notes")}'
         if "verificationLevel" in case:
             assert result["verificationLevel"] == case["verificationLevel"], case["name"]
@@ -96,7 +138,21 @@ def _assert_reason(case, result):
         assert reason == localized(case["reason"]), f'{case["name"]}: exact reason {reason!r}'
 
 
-def _run_approval_cases(section, keys):
+def _unsupported_outcome(case, result, name):
+    """Without ML-DSA, a case whose inputs need it must refuse; one the vector accepts must name the
+    unsupported runtime. A vector refusal stays a refusal (its exact text may then be the unsupported
+    reason instead)."""
+    assert result["ok"] is False, f'{case["name"]}: verified without ML-DSA support'
+    reason = result.get("reason") or ""
+    unsupported = "ML-DSA-65 is unsupported" in reason
+    if case["ok"]:
+        assert unsupported, f'{case["name"]}: {reason}'
+    elif not unsupported:
+        _assert_reason(case, result)  # refused before any witness was verified: the vector's own text
+    _tally(name, "refused-without-ml-dsa")
+
+
+def _run_approval_cases(section, keys, name="approvals"):
     for case in section["cases"]:
         raw = {**section["expected"], **case.get("expected", {})}
         # A WEBAUTHN witness verifies under the credential's COSE_Key; such cases say so explicitly.
@@ -133,6 +189,10 @@ def _run_approval_cases(section, keys):
             expected_rp_id=options.get("expectedRpId"),
             require_user_verification=options.get("requireUserVerification", True),
         )
+        if not PQ and _needs_ml_dsa(case):
+            _unsupported_outcome(case, result, name)
+            continue
+        _tally(name, "checked")
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
         if "signers" in case:
             assert result.get("signers") == case["signers"], case["name"]
@@ -156,7 +216,7 @@ def _run_platform_cases(section, keys):
         _assert_reason(case, result)
 
 
-def _run_authority_cases(section, keys):
+def _run_authority_cases(section, keys, name="agentAuthority"):
     for case in section["cases"]:
         raw = {**section["expected"], **case.get("expected", {})}
         expected = {**raw, "approvers": _approvers(raw["approverKeyIds"], keys) if "approverKeyIds" in raw else _did_approvers(raw["approverDids"], keys)}
@@ -165,6 +225,10 @@ def _run_authority_cases(section, keys):
             case["receipt"], expected, as_of=_at(options["asOf"]),
             clock_skew_seconds=options.get("clockSkewSeconds", 30),
         )
+        if not PQ and _needs_ml_dsa(case):
+            _unsupported_outcome(case, result, name)
+            continue
+        _tally(name, "checked")
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
         if "signers" in case:
             assert result["authority"]["signers"] == case["signers"], case["name"]
@@ -173,7 +237,7 @@ def _run_authority_cases(section, keys):
         _assert_reason(case, result)
 
 
-def _run_delegation_cases(section, keys):
+def _run_delegation_cases(section, keys, name="delegation"):
     assert section["cases"], "delegation"
     for case in section["cases"]:
         raw = {**section["expected"], **case.get("expected", {})}
@@ -184,6 +248,10 @@ def _run_delegation_cases(section, keys):
             case["receipt"], expected, as_of=_at(options["asOf"]),
             clock_skew_seconds=options.get("clockSkewSeconds", 30),
         )
+        if not PQ and _needs_ml_dsa(case):
+            _unsupported_outcome(case, result, name)
+            continue
+        _tally(name, "checked")
         assert result["ok"] is case["ok"], f'{case["name"]}: {result.get("reason")}'
         delegation = result.get("delegation") or {}
         if "signers" in case:
@@ -235,6 +303,19 @@ class TestVerifierParityVectors(unittest.TestCase):
     _run_approval_cases(section["approvals"], keys)
     _run_delegation_cases(section["delegation"], keys)
     _run_authority_cases(section["agentAuthority"], keys)
+
+  def test_post_quantum_vectors(self):
+    # ADR 032: own keys; approvals/delegation/agentAuthority like enrolledDevice, bundles like
+    # `bundles` with the case policy plus signerKeyIds/requireSignatures. Without ML-DSA, every case
+    # that needs it is held to the fail-closed rule instead (see _needs_ml_dsa).
+    section = _load()["postQuantum"]
+    for part in ("approvals", "delegation", "agentAuthority", "bundles"):
+        assert section[part]["cases"], part
+    keys = {item["id"]: item for item in section["keys"]}
+    _run_approval_cases(section["approvals"], keys, "postQuantum.approvals")
+    _run_delegation_cases(section["delegation"], keys, "postQuantum.delegation")
+    _run_authority_cases(section["agentAuthority"], keys, "postQuantum.agentAuthority")
+    _run_bundle_cases(section["bundles"]["cases"], keys, None, "postQuantum.bundles")
 
   def test_approval_signature_algorithm_and_four_eyes_vectors(self):
     vectors = _load()
