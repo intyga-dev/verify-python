@@ -9,6 +9,11 @@ This distribution is **assembled at build time** rather than kept as a standalon
 entry below describes a change to that extracted surface, which usually arrives as a change to
 `packages/sdk-python` — check its changelog too when tracing a behaviour.
 
+## [2.5.1]
+
+- No change to the verifier. Released alongside `intyga-sdk` 2.5.1 because the PyPI release
+  publishes both distributions together and refuses one that is already published.
+
 ## [2.5.0]
 
 Changes to the extracted verifier surface; see the `intyga-sdk` 2.5.0 entry for the full list.
