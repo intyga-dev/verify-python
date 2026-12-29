@@ -794,6 +794,8 @@ def verify_evidence_bundle(bundle, *, trusted_roots=None, anchors=None, anchor_p
         if not execution["byNonce"]:
             failed.append({"seq": "-", "reason": "Required confirmed execution: the bundle records no execution"})
         for nonce, item in execution["byNonce"].items():
+            # §4.7.4: a late confirmation does not make the status `confirmed`, so it cannot satisfy this
+            # policy; beside an in-window confirmation it is not a failure either.
             if item["status"] != "confirmed":
                 failed.append({"seq": item["dispatchSeq"] or (item["evidenceSeqs"] or ["-"])[0],
                                "reason": f"Required confirmed execution: nonce {nonce} is {item['status']}"})

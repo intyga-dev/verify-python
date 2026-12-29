@@ -420,6 +420,8 @@ class TestExecutionEvidenceVectors(unittest.TestCase):
         findings = expected.get("findings") or {}
         if "lateContradicted" in findings:
           self.assertEqual(result["execution"]["lateContradicted"], findings["lateContradicted"])
+        if "lateConfirmed" in findings:
+          self.assertEqual(result["execution"]["lateConfirmed"], findings["lateConfirmed"])
         if "untrustedContradicted" in findings:
           self.assertEqual(result["execution"]["untrustedContradicted"], findings["untrustedContradicted"])
         if "dispatchConflicts" in findings:

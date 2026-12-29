@@ -218,6 +218,23 @@ class TestEvaluation(unittest.TestCase):
                              policy=None)
         self.assertEqual(untrusted["lateContradicted"], [])
 
+    def test_a_late_trusted_confirmation_is_a_finding_and_never_a_status(self):
+        late = "2026-10-05T14:20:00.000Z"
+        r = evaluate(approval_leaf("1"), dispatch_leaf("2"), evidence_leaf("3", sampled_at=late))
+        self.assertEqual(r["checks"][0]["status"], "stale")
+        self.assertEqual((r["unconfirmed"], r["confirmed"]), ([NONCE], []))
+        self.assertEqual(r["byNonce"][NONCE]["lateConfirmation"], ["3"])
+        self.assertEqual(r["lateConfirmed"], [NONCE])
+        self.assertEqual(r["byNonce"][NONCE]["lateContradiction"], [])
+        # The window is the one the governing Dispatch Record opened: the finding does not move it.
+        self.assertEqual(r["byNonce"][NONCE]["effectiveDeadline"], T_DEADLINE)
+        # A late CONTRADICTED, an early confirmed, or an untrusted late confirmed are not this finding.
+        for e in (evidence_leaf("3", verdict="contradicted", sampled_at=late),
+                  evidence_leaf("3", sampled_at="2026-10-05T13:00:00.000Z")):
+            self.assertEqual(evaluate(approval_leaf("1"), dispatch_leaf("2"), e)["lateConfirmed"], [], e["event"])
+        untrusted = evaluate(approval_leaf("1"), dispatch_leaf("2"), evidence_leaf("3", sampled_at=late), policy=None)
+        self.assertEqual(untrusted["lateConfirmed"], [])
+
     def test_the_window_is_evaluated_on_sampled_at_with_a_30s_allowance(self):
         def at(sampled_at):
             return evaluate(approval_leaf("1"), dispatch_leaf("2"), evidence_leaf("3", sampled_at=sampled_at))["checks"][0]

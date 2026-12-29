@@ -128,9 +128,9 @@ Evidence Record and an Execution Status (`confirmed`, `contradicted`, `unconfirm
 `notBefore`/`notAfter` interval, checked at the anchored time of the record's own checkpoint and
 nothing else — an entry with any other member or a non-string bound fails closed), `execution_now`,
 `evidence_skew_seconds` (default 30) and `max_evidence_window_seconds` (default 86 400). Dispatch
-conflicts, late contradictions, untrusted contradictions, capped windows and per-source counter gaps
+conflicts, late contradictions, late confirmations, untrusted contradictions, capped windows and per-source counter gaps
 and divergences are reported as findings; `require_execution_confirmed` fails on all but a capped
-window.
+window and a late confirmation, which never counts as confirmed.
 `confirmed` reports what a source you trust observed, not physical truth (§4.7.6).
 
 ## Also available in

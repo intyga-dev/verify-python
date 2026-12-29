@@ -530,6 +530,7 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
     # Per nonce: the governing Dispatch Record of its bound statements (first seen).
     governing_by_nonce: Dict[str, Dict[str, Any]] = {}
     late_contradictions: Dict[str, List[str]] = {}
+    late_confirmations: Dict[str, List[str]] = {}
     untrusted_contradictions: Dict[str, List[str]] = {}
     continuity_records: Dict[str, List[Tuple[int, str]]] = {}
     for item in entries:
@@ -568,8 +569,10 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
                 elif sampled_ms > deadline_ms:
                     check = _check("stale", _with_note("Sampled after the dispatch evidence window (late).", note),
                                    statement, trusted)
-                    if trusted and statement["verdict"] == "contradicted":
-                        late_contradictions.setdefault(nonce, []).append(seq)
+                    if trusted:
+                        # Both verdicts are findings of their own (§4.7.4); neither is counted by the status.
+                        late = late_contradictions if statement["verdict"] == "contradicted" else late_confirmations
+                        late.setdefault(nonce, []).append(seq)
                 else:
                     check = _check("verified", _with_note("Statement verified and bound to its dispatch and approval.", note),
                                    statement, trusted)
@@ -579,7 +582,8 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
 
     result: Dict[str, Any] = {"checks": checks, "byNonce": {}, "confirmed": [], "contradicted": [],
                               "unconfirmed": [], "pending": [], "notReported": [],
-                              "lateContradicted": [], "untrustedContradicted": [], "dispatchConflicts": [],
+                              "lateContradicted": [], "lateConfirmed": [], "untrustedContradicted": [],
+                              "dispatchConflicts": [],
                               "sources": _continuity(continuity_records)}
     for nonce in sorted(set(approval_hashes) | set(dispatches) | set(evidence_seqs), key=_utf16_key):
         counted = [c for c in checks if c["nonce"] == nonce and c["status"] == "verified" and c["trusted"]]
@@ -599,6 +603,7 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
             status = "pending"
         conflict = [d["seq"] for d in all_dispatches] if len({d["payloadSha256"] for d in all_dispatches}) > 1 else []
         late = late_contradictions.get(nonce, [])
+        late_confirmation = late_confirmations.get(nonce, [])
         untrusted = untrusted_contradictions.get(nonce, [])
         result["byNonce"][nonce] = {"status": status,
                                     "dispatchSeq": dispatch["seq"] if dispatch else None,
@@ -609,6 +614,7 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
                                     "windowCapped": deadline[1] if deadline else False,
                                     "dispatchConflict": conflict,
                                     "lateContradiction": late,
+                                    "lateConfirmation": late_confirmation,
                                     "untrustedContradiction": untrusted,
                                     "evidenceSeqs": evidence_seqs.get(nonce, [])}
         result["notReported" if status == "not_reported" else status].append(nonce)
@@ -618,4 +624,6 @@ def evaluate_execution_evidence(entries: List[Dict[str, Any]], *, policy: Option
             result["untrustedContradicted"].append(nonce)
         if late:
             result["lateContradicted"].append(nonce)
+        if late_confirmation:
+            result["lateConfirmed"].append(nonce)
     return result
