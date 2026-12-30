@@ -41,6 +41,8 @@ if not result["ok"]:
     raise SystemExit(f"refusing to proceed: {result['reason']}")
 ```
 
+**Build `EXPECTED["params"]` from what you are about to run, never from `receipt["params"]`.** The `params`, `target` and `actionType` on the receipt are an unsigned echo for display (DIV §4.4.1): anyone who holds the receipt can edit them, and the verifier ignores them. Passing them back as the expectation only compares the receipt with itself, and says nothing about what your code will execute.
+
 One byte of drift — a swapped target, an appended region — and verification fails, because the signature was over the exact bytes you just recomputed.
 
 Tenant-bound DIV v2 receipts require that independently configured `tenantId` and compare it exactly,

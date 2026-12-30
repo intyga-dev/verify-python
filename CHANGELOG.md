@@ -9,6 +9,12 @@ This distribution is **assembled at build time** rather than kept as a standalon
 entry below describes a change to that extracted surface, which usually arrives as a change to
 `packages/sdk-python` — check its changelog too when tracing a behaviour.
 
+## [2.6.1]
+
+- README: build the expected `params` from what you are about to run, never from `receipt["params"]`, which is an
+  unsigned echo (DIV §4.4.1). A new test pins that editing the echo cannot carry a swapped action. No
+  change to verification.
+
 ## [2.6.0]
 
 - DEWP 1.3.0 **late confirmation** (§4.7.4, specification edition 1.6.0): a trusted, bound `confirmed`

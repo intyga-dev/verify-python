@@ -88,6 +88,28 @@ class TestVerify(unittest.TestCase):
         )
         self.assertFalse(wrong["ok"])
 
+    def test_an_edited_params_echo_cannot_carry_a_swapped_action(self):
+        # receipt["params"], like its target and actionType, is an unsigned echo (DIV §4.4.1): rewriting
+        # it to match a swapped action must not make the swap verify.
+        r = self.webauthn["receipt"]
+        e = self.webauthn["expected"]
+        genuine = {
+            "target": e["target"],
+            "actionType": e["actionType"],
+            "params": e["params"],
+            "nonce": e["nonce"],
+            "approvers": {"publicKeys": [r["signerPublicKey"]]},
+        }
+        pins = {"expected_origin": self.webauthn["origin"], "expected_rp_id": self.webauthn["rpId"]}
+        swapped = {"actionType": "payments.refund", "params": {"amount": 99999}}
+
+        res = intyga_verify.verify_approval_receipt({**r, **swapped}, {**genuine, **swapped}, **pins)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "target/params/actionType do not match what was approved")
+        # The refusal comes from the caller's own values, not from the edit.
+        res = intyga_verify.verify_approval_receipt({**r, **swapped}, genuine, **pins)
+        self.assertTrue(res["ok"], res)
+
 
 if __name__ == "__main__":
     unittest.main()
